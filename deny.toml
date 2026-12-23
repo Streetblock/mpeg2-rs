@@ -1,0 +1,8 @@
+[licenses]
+include-dev = true
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause", # WHATWG data in encoding_rs
+    "Unicode-3.0",  # Unicode tables in unicode-ident
+]

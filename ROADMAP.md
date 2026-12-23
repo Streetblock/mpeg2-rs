@@ -1,0 +1,282 @@
+# Roadmap für mpeg2-rs
+
+**Stand 24. Dezember 2026.** Unser erstes sichtbares Ergebnis ist eine
+laufende GStreamer-Pipeline, in der unser Demuxer die Video- und Audiospuren
+einer Aufnahme trennt. Danach ersetzen wir den vorhandenen Videoparser und
+Decoder einzeln. Sobald die Bildrekonstruktion stimmt, nutzen wir sie auch
+im Encoder. Der TS-Muxer kann parallel entstehen.
+
+Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
+(MP@ML) über MPEG-2 Transport Stream**. Es umfasst progressives und
+zeilensprungcodiertes SD-Video mit 4:2:0-Farbabtastung. Audio führen wir
+als eigene Spur durch die Pipeline. Ein eigener Audiocodec wäre ein
+separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
+
+## Reihenfolge
+
+| Etappe | Ergebnis | Voraussetzung |
+| --- | --- | --- |
+| M0 · vorhanden | Einzelnes Paket lesen und PID ermitteln | – |
+| M1 · als Nächstes | TS-Pakete in einem beliebig aufgeteilten Datenstrom finden und prüfen | M0 |
+| M2 | Programme auswählen und Elementarströme mit Zeitstempeln ausgeben | M1 |
+| M3 | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
+| M4 | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
+| M5 | Video decodieren und in GStreamer anzeigen | M4 |
+| M6 | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
+| M7 | Video- und Audiospuren in TS verpacken | M2 und M3, parallel zu M4–M6 |
+| M8 | Durchgängige Aufnahme und Wiedergabe für MP@ML freigeben | M3–M7 |
+
+Die Nummern geben die empfohlene Reihenfolge für eine Person an. Bei
+paralleler Arbeit kann der Videopfad direkt mit einem Elementarstrom
+beginnen. Erst bei M8 müssen alle fünf Plugin-Elemente zusammenspielen.
+
+**Architektur.** Transport, Videosyntax und Bildverarbeitung bekommen
+getrennte Rust-APIs. Der `no_std`-Kern verarbeitet geliehene Eingabedaten.
+Zustandsbehaftete Komponenten melden, wie viel sie verarbeitet haben, wann
+sie mehr Daten benötigen und wie sich gepufferte Ausgaben am Ende abrufen
+lassen. Der Aufrufer kann den Zustand bei einem Sprung verwerfen. Für
+Bildpuffer ist `alloc` vorgesehen. GStreamer-Typen, Threads und E/A bleiben
+in den Adaptern mit `std`.
+
+## Ausgangspunkt und nächste Änderungen
+
+[`Packet`](src/ts.rs) prüft Länge und Sync-Byte eines einzelnen 188-, 192-
+oder 204-Byte-Frames und gibt eine Sicht auf dessen 188 TS-Bytes zurück. Der Parser
+prüft keine Parität. Im [Beispiel](examples/pids.rs) erledigt derzeit
+`mpeg-ts` die Synchronisierung. Die [Tests](tests/packets.rs) vergleichen
+alle 65.536 Kombinationen aus PID und drei Flags mit zwei Rust-Bibliotheken.
+Der [Benchmark](README.md#benchmark) misst nur Sync-Prüfung und PID-Zugriff.
+
+### M1 · Paketparser und Synchronisierung
+
+Die ersten vier Änderungen lassen sich einzeln prüfen und zusammenführen.
+
+- [ ] **Header ergänzen.** Transportfehler, Start einer Nutzdateneinheit,
+  Priorität, Verschlüsselung, Adaptionsfeldsteuerung und Kontinuitätszähler
+  auslesen. Die bisherige Bedeutung von `Packet::parse` beibehalten.
+- [ ] **Nutzdaten abgrenzen.** Adaptionsfeld, PCR und Diskontinuität sicher
+  lesen. Reservierte Werte, ein zu langes Feld, ein Paket ohne Nutzdaten und
+  ein leeres Feld getrennt testen. Nur geprüfte Teilbereiche zurückgeben.
+- [ ] **Paketgrenzen finden.** Feste und automatisch erkannte Paketlängen
+  anbieten. Sync-Kandidaten über mehrere Pakete bestätigen. Den Restpuffer
+  begrenzen, verworfene Bytes melden und das Verhalten bei kurzen Eingaben
+  und am Streamende festlegen.
+- [ ] **Beispiel umstellen.** `pids` auf die eigene Synchronisierung umstellen.
+  `mpeg-ts` und `mpeg2ts-reader` als Vergleich in Tests und Benchmarks behalten.
+
+**Abnahme für M1**
+
+Derselbe Strom ergibt bei jeder einzelnen Trennstelle und
+bei zufälligen Blockgrößen dieselben Paketbytes, PIDs und Offsets. Tests
+decken falsche Sync-Bytes in Nutzdaten, Byteverlust und abgebrochene Enden ab.
+Der Einzelpaketparser bleibt kopierfrei und ohne Heap nutzbar.
+
+### M2 · Programme, Nutzdaten und Zeit
+
+1. Kontinuität je PID verfolgen. Duplikate, reine Adaptionspakete, Lücken,
+   signalisierte Sprünge und verschlüsselte Nutzdaten unterscheiden.
+2. PSI-Abschnitte über Paketgrenzen zusammenfügen. Pointer, Länge, CRC,
+   Version und Vollständigkeit prüfen. PAT und PMT auch beim Wechsel eines
+   Programms konsistent aktualisieren.
+3. PES-Header und Nutzdaten inkrementell ausgeben, auch bei unbekannter
+   PES-Länge. PCR, PTS und DTS getrennt führen. 33-Bit-Überläufe der
+   Zeitstempel von echten Sprüngen unterscheiden. Für das letzte PES
+   einen expliziten Abschluss vorsehen.
+
+**Abnahme für M2**
+
+In einem Teststrom mit zwei Programmen lässt sich zwischen den jeweiligen
+Video- und Audiospuren umschalten. Nutzdaten je Spur stimmen bytegenau mit den eingespeisten
+Elementarströmen überein. Zeitstempel stimmen nach Umrechnung auf dieselbe
+Zeitbasis. Ein Paketverlust beschädigt keine unbeteiligte Spur. Nach einem
+PMT-Wechsel erscheinen keine Daten mehr auf entfernten Spuren.
+
+### M3 · Erstes GStreamer-Plugin
+
+Ein separates Rust-Paket mit `std` bindet den Kern an GStreamer an. Der
+Demuxer startet als `GstElement` mit einem TS-Eingang und dynamischen
+Ausgängen. Zuerst lokale Dateien mit sequenzieller Wiedergabe unterstützen,
+danach Live-Eingaben, Programmwechsel und Suchen in geeigneten Dateien.
+
+**Abnahme für M3**
+
+`gst-inspect-1.0` findet das Plugin. Im [Referenzlauf](#referenzlauf)
+ersetzen wir ausschließlich [`tsdemux`](https://gstreamer.freedesktop.org/documentation/mpegtsdemux/tsdemux.html).
+Die 25 Bilder und ihre Präsentationszeiten bleiben erhalten. Ein zweiter Test
+prüft Audio und Video gleichzeitig, eine unverbundene Spur, dynamische
+Ausgänge, Flush und einen Neustart ohne Daten aus der vorigen Wiedergabe.
+
+### M4 · Videoparser
+
+Einen begrenzten Bitleser und eine Startcodesuche entwickeln. Sequenz,
+Bildgruppe (GOP), Bild, Erweiterungen und Slices lesen. Bildgrenzen können
+mitten in einem PES liegen. Auflösung, Pixelseitenverhältnis, Bildrate,
+Profil, Farbinformationen und Halbbildreihenfolge weitergeben. Den Parser
+über [`GstBaseParse`](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
+anbinden.
+
+**Abnahme für M4**
+
+Der eigene Parser ersetzt [`mpegvideoparse`](https://gstreamer.freedesktop.org/documentation/videoparsersbad/mpegvideoparse.html)
+vor einem vorhandenen Decoder. Geteilte Startcodes, mehrere Bilder pro
+Eingabe, das letzte Bild ohne folgenden Startcode und ein Auflösungswechsel
+funktionieren. Die Ausgabe meldet `parsed=true` nur für vollständig
+abgegrenzte Einheiten. Unbekannte Erweiterungen bringen die Suche nicht aus
+dem Takt.
+
+### M5 · Decoder bis Main Profile @ Main Level
+
+| Schritt | Implementierung | Nachweis |
+| --- | --- | --- |
+| 5a | I-Bilder, variable Codelängen, DC-Prädiktion, Koeffizienten, Scanreihenfolge, inverse Quantisierung, Mismatch Control und IDCT | Bekannte Blöcke und Intra-Sequenzen gegen Sollwerte prüfen |
+| 5b | P-Bilder, Bewegungsvektoren, Halbpixelinterpolation, übersprungene Makroblöcke und Referenzbilder | Bewegte Motive und Bildränder ohne zunehmende Abweichungen rekonstruieren |
+| 5c | B-Bilder, bidirektionale Prädiktion, offene und geschlossene GOPs, verzögerte Ausgabe | Bildzahl, Präsentationsreihenfolge und letzte gepufferte Referenz nach Streamende prüfen |
+| 5d | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
+
+Den Speicher für Bildflächen von Anfang an mit getrennten Zeilenabständen,
+sichtbaren Abmessungen und Halbbildern planen. Ab 5a über
+[`GstVideoDecoder`](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
+Rohbilder ausgeben. Nach Flush oder fehlenden Referenzen kontrolliert
+wieder einsteigen. Das Verhalten bei beschädigten Bildern dokumentieren.
+
+**Abnahme für M5**
+
+Für jede Testsequenz Bildzahl, Reihenfolge, Zeitstempel und
+Y-, Cb- und Cr-Werte pro Bild prüfen. Für Rundungsabweichungen die zum
+Testvektor gehörenden Konformitätsgrenzen anwenden. FFmpeg und OxideAV
+liefern zusätzliche Vergleiche. Vor einer MP@ML-Aussage auch die geforderte
+MPEG-1-Decodierkompatibilität einschließlich reiner D-Bild-Sequenzen prüfen.
+
+### M6 · Encoder
+
+1. **Intra.** Bitwriter, Vorwärts-DCT, Quantisierung und Entropiecodierung
+   für I-Bilder implementieren. Einen einfachen Elementarstrom über
+   [`GstVideoEncoder`](https://gstreamer.freedesktop.org/documentation/video/gstvideoencoder.html)
+   ausgeben und durch einen unabhängigen Decoder abspielen.
+2. **Bewegung.** Zuerst P-Bilder mit begrenzter Bewegungssuche, danach
+   B-Bilder und konfigurierbare GOPs ergänzen. Für die Prädiktion die lokal
+   rekonstruierten Referenzen verwenden. Dieselben Rekonstruktionsroutinen
+   wie im Decoder nutzen. PTS, DTS, Latenz und erzwungene Schlüsselbilder prüfen.
+3. **Sendebetrieb.** Zeilensprung, Szenenwechsel, variable und konstante
+   Zielbitrate sowie das VBV-Puffermodell ergänzen. Einen Modus mit geringer
+   Verzögerung ohne B-Bilder anbieten.
+
+**Abnahme für M6**
+
+Die Ausgabe durch einen unabhängigen Bitstromprüfer und einen
+externen Decoder schicken. Bildzahl, Bildfolge, Profil- und Levelgrenzen,
+Pufferfüllstand und Bitrate über die Zeit prüfen. Für ruhige, bewegte und
+verrauschte Szenen bei gleicher Bitrate Qualität (PSNR/SSIM), Laufzeit und
+Speicher mit einem Referenzencoder vergleichen. Eigene Rücklesetests allein
+können gemeinsame Fehler von Encoder und Decoder verdecken.
+
+### M7 · TS-Muxer
+
+Schon vor dem eigenen Encoder mit fremdcodierten Testspuren beginnen.
+PES bilden, PIDs vergeben, PAT und PMT wiederholen, PCR einfügen und
+Kontinuitätszähler führen. Erst einen Einzelprogrammstrom mit 188-Byte-Paketen
+erzeugen, dann Audio, mehrere Programme, konstante Transportrate mit
+Nullpaketen und M2TS ergänzen. Für mehrere Eingänge im Plugin
+[`GstAggregator`](https://gstreamer.freedesktop.org/documentation/base/gstaggregator.html)
+einsetzen.
+
+**Abnahme für M7**
+
+Ein externer Demuxer liefert beide eingespeisten Spuren
+bytegenau zurück. PCR-Abstände, Zeitstempel, Tabellenintervalle und
+Transportpuffer mit einem unabhängigen Analysator prüfen. Ein früher
+endender Audioeingang darf die Videoausgabe nicht blockieren.
+
+### M8 · Freigabe für Aufnahme und Wiedergabe
+
+- [ ] **Wiedergabe** mit eigenem Demuxer, Parser und Decoder. Datei und
+  Live-Quelle, Programmwechsel, Suchen, Streamabbruch und Neustart testen.
+- [ ] **Aufnahme** mit eigenem Encoder und Muxer. Das Ergebnis in einer
+  fremden Pipeline abspielen. Umgekehrt fremde Aufnahmen lesen.
+- [ ] **Vollständiger Durchlauf** von Rohvideo über Encoder, TS-Muxer,
+  TS-Demuxer, Parser und Decoder zurück zum Rohvideo. Audio synchron
+  durchreichen. Einen mehrstündigen Lauf auf wachsenden Speicherbedarf,
+  Zeitdrift und blockierte Ausgänge untersuchen.
+- [ ] **Freigabebericht** mit unterstützten Profilen, Leveln, Plattformen,
+  Testmaterial, Messergebnissen und offenen Abweichungen erstellen. API,
+  Beispiele, Paketinhalt, Lizenzhinweise und Installationsweg des Plugins prüfen.
+
+## Ausbau nach Priorität
+
+Die Abdeckung ab M1 in einer Matrix für **Lesen, Decodieren, Encodieren
+und GStreamer** getrennt führen. Jeder Eintrag erhält einen Testfall,
+einen Status und bekannte Einschränkungen. Nur zulässige Kombinationen aus
+Profil und Level aufnehmen. Bei fehlender Unterstützung einen verständlichen
+Fehler liefern.
+
+1. **HD und professionelle Formate.** Simple Profile separat prüfen und
+   Main Profile auf 720p und 1080i erweitern. Dann 4:2:2, High
+   Profile und zulässige HighP-Kombinationen für 1080p50/60 prüfen.
+2. **Weitere System- und Containerformate.** Program Stream mit Pack- und
+   Systemheadern, Zeitbasis und Suchindex ergänzen. Den MP4-Pfad zunächst
+   über bestehende Containerwerkzeuge testen. [MP4](https://www.iso.org/standard/79110.html)
+   und fragmentiertes MP4 getrennt behandeln. Beim Umverpacken müssen
+   codierte Bilddaten, Darstellungszeiten und Bildreihenfolge erhalten bleiben.
+3. **Spezialprofile.** SNR Scalable, Spatially Scalable und Multiview
+   jeweils mit geeigneten Mehrschicht-Testströmen entwickeln. Abhängigkeiten
+   zwischen Schichten und die Wiedergabe der Basisschicht prüfen.
+4. **Breitere TS-Unterstützung.** Je nach Einsatz DVB-/ATSC-Tabellen,
+   Untertitel, Metadaten und zusätzliche Audioformate ergänzen.
+   Fehlerkorrektur für 204-Byte-Pakete separat bewerten.
+
+## Prüfungen ab der ersten Änderung
+
+| Bereich | Laufende Prüfung |
+| --- | --- |
+| Sicherheit | Eingabelängen, Bildgrößen und Speicherbedarf vor jeder Allokation prüfen. Grenzen für Spuren, Puffer und Arbeit pro Eingabe setzen. Parser und Zustandswechsel mit Fuzzing testen. Minimalfälle als Regressionstests behalten. |
+| Portabilität | [Kern ohne Heap](README.md#architecture) auf Bare Metal bauen. `alloc` für Bildpuffer zulassen. Linux nativ testen, FreeBSD, Windows und macOS zunächst cross-kompilieren und vor Supportzusagen nativ testen. |
+| GStreamer | Mit [GstHarness](https://gstreamer.freedesktop.org/documentation/check/gstharness.html) Daten, Caps, Segmente, Flush und EOS je Element prüfen. Zusätzlich vollständige Pipelines mit langsamen Abnehmern, Rückstau und Formatwechseln ausführen. |
+| Leistung | Ab M1 Durchsatz, Speichermaximum und Kopien messen. Ab M5 Bilder/s, Latenz, CPU und Qualität auf festgehaltener Hardware ergänzen. Erst die skalare Variante absichern, dann SIMD und Parallelisierung gegen dieselben Testfälle prüfen. |
+| Rechte | Testdaten mit Herkunft und Nutzungsrechten erfassen. Fremdcode und Werkzeuge getrennt halten. Vor Veröffentlichung Abhängigkeiten, MIT-/Apache-2.0-Hinweise, Namen und relevante Patente nach Funktion und Zielmarkt prüfen. |
+
+Für die erste Freigabe auf einem dokumentierten Linux-Referenzsystem
+mindestens Echtzeit für 720 × 576 bei 25 Bildern/s anstreben. Encoder und
+Decoder einzeln sowie die gesamte Pipeline messen. Den Messaufbau und die
+Grenzen für Latenz, Qualität und Speicher vor dem jeweiligen Optimierungslauf
+festlegen. Ein reiner PID-Benchmark erlaubt keine Aussage zur Videoleistung.
+
+## Referenzlauf
+
+Vor M1 im Projektstamm mit Rust und GStreamer ausführbar. Der Lauf erzeugt
+einen kurzen Teststrom und liest dessen Paketkennungen mit dem aktuellen
+Rust-Beispiel. Die Videocodierung und -decodierung übernehmen hier vollständig
+die vorhandenen GStreamer-Elemente. Die Dateien bleiben im ausgegebenen
+temporären Verzeichnis.
+
+```sh
+set -eu
+work=$(mktemp -d)
+echo "$work"
+gst-launch-1.0 -q videotestsrc num-buffers=25 pattern=ball ! \
+  video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
+  mpeg2enc format=3 b-per-refframe=2 ! mpegvideoparse ! \
+  mpegtsmux ! filesink location="$work/clip.ts"
+cargo run --locked --quiet --example pids < "$work/clip.ts"
+gst-launch-1.0 -q filesrc location="$work/clip.ts" ! tsdemux ! \
+  mpegvideoparse ! avdec_mpeg2video ! video/x-raw,format=I420 ! \
+  filesink location="$work/ref.yuv"
+test "$(wc -c < "$work/ref.yuv")" -eq 3801600
+```
+
+Der lokale Referenzlauf mit GStreamer 1.28.2 lieferte 25 Bilder
+(2 I-, 8 P- und 15 B-Bilder). Die Größenprüfung erwartet 25 × 352 × 288 × 3/2
+Bytes für I420. Sie prüft ausschließlich die Gesamtlänge. Für spätere
+Vergleiche Bildreihenfolge und Pixel prüfen, denselben Clip verwenden
+und genau ein Element pro Test austauschen.
+
+## Normen und Vergleich
+
+- [ITU-T H.222.0 / ISO/IEC 13818-1](https://www.itu.int/rec/T-REC-H.222.0/en)
+  für Transport- und Programmströme, insbesondere Abschnitt 2.4 für TS und PES.
+- [ITU-T H.262 / ISO/IEC 13818-2](https://www.itu.int/rec/T-REC-H.262/en)
+  für Videosyntax, Rekonstruktion sowie Profile und Level in den Kapiteln 6–8.
+- [ISO/IEC 13818-4](https://www.iso.org/standard/40092.html) mit den
+  einschlägigen Ergänzungen für getrennte Prüfungen von Bitströmen und
+  Decodern. Passende Konformitätsvektoren früh beschaffen. Fehlende Tests
+  als offen ausweisen. Interoperabilität mit einer Referenz allein belegt
+  keine Normkonformität.

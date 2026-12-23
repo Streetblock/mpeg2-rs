@@ -1,0 +1,18 @@
+[package]
+name = "mpeg2"
+version = "0.1.0"
+edition = "2024"
+description = "Read MPEG-2 transport packets from TS, M2TS and 204-byte frames"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["mpeg2", "mpeg-ts", "m2ts", "transport-stream"]
+categories = ["multimedia::video", "parser-implementations", "no-std", "no-std::no-alloc"]
+include = ["src/**", "examples/**", "benches/**", "tests/**", "README.md", "ROADMAP.md", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[dev-dependencies]
+mpeg-ts = "0.12.2"
+mpeg2ts-reader = "0.18.2"
+
+[[bench]]
+name = "pid"
+harness = false
