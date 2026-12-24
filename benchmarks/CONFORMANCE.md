@@ -1,12 +1,84 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5j. Die Abnahme ist offen.**
+**Stand 24. Dezember 2026, M5k. Die formale Konformität ist für den Decoder
+und für die einzelnen Eingabeströme getrennt zu beurteilen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
 (`a5c1356`) scheiterten beide [eigenen MPEG-1-Proben](../tests/pictures/mpeg1.rs)
 am ersten Bild. M5e liefert alle vier I/P/B- und zwei D-Bilder mit den
 erwarteten Y-, Cb- und Cr-Werten in Präsentationsreihenfolge. OxideAV
 0.0.15 bestätigt die Sollwerte separat. Die D-Bilder nutzen MPEG-1-Syntax.
+
+## Abnahme des Decoders
+
+**MP@ML ist noch nicht nachgewiesen.** Im aktuellen Lauf mit den 43
+prüfsummengeprüften regulären Archiven decodiert die Standardeinstellung
+42 Ströme mit 1.472 Ausgabebildern vollständig. Nur [LEP 11](#lep-11-im-decodervergleich)
+benötigt die Option für reservierte Seitenverhältnisse. Einschließlich
+dieses zweiten Versuchs bleiben alle 1.475 I420-Bilder bytegleich zu M5h.
+Das belegt die Stabilität gegenüber diesem Stand. Gegen libav liegen
+38 Standardläufe und der zusätzliche Wiedergabelauf im lokalen Toleranzbereich.
+Drei Vergleiche liegen darüber, für die D-Bilder fehlt eine nutzbare Ausgabe
+von libav. MSSG und die fünf gesonderten Grenzfälle wurden nicht erneut ausgeführt.
+
+Die [Gliederung von ISO/IEC 13818-4:2004, §§6.3 und 6.4](https://cdn.standards.iteh.ai/samples/40092/15a0aeb319344473abe7f78b200ee513/ISO-IEC-13818-4-2004.pdf#page=3)
+trennt die Anforderungen an den Decoder und die zugehörigen Prüfverfahren.
+Die folgende Zuordnung beschreibt unseren Prüfstand. Für die endgültige
+Entscheidung fehlen der vollständige Abgleich des Normtexts einschließlich
+anwendbarer Berichtigungen und die unten genannten Messungen.
+
+| Anforderung | Vorhandener Nachweis | Noch zu prüfen |
+| --- | --- | --- |
+| §§6.3.1–2, 6.4.1 und 6.4.4, Rechengenauigkeit | [Sollwerte für eigene Blöcke](../tests/intra.rs), [IDCT-Statistik und Fehlergrenze](#genauigkeit-der-idct), laufende I420-Vergleiche | Arithmetik ohne und mit IDCT separat prüfen. Für den statischen Vergleich die vorgeschriebenen Referenzbilder vor der Prädiktion bereitstellen und die maßgeblichen Fehlerschranken je Fall anwenden. ISO/IEC 23002-1, Anhänge A und B, vollständig abgleichen. |
+| §§6.3.3, 6.4.2 und 6.4.5, Ausgabe und Zeitverhalten | Bildanzahl, Reihenfolge, Entleerung, [Zeitstempel aus TS](../gstreamer/tests/reference.rs) und [Halbbilder](../tests/interlaced.rs) | Dynamischer Test bei kontrollierter Zufuhr mit gemessenen Ausgabezeitpunkten, Feldparität und Wiederholungen nach [H.262 §7.12](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=127). Die VBV-Rechnung misst keine Ausgabetermine. |
+| §§6.3.4–5, MPEG-1 und Profilhierarchie | [Eigene MPEG-1-Fälle](../tests/mpeg1.rs) sowie [MP@LL, SP@ML und MP@ML](../tests/mpml.rs) | Die anwendbaren Fälle jeder Teilmenge mit dem vorgeschriebenen Verfahren auswerten. |
+| §§6.3.6–7, Erweiterungen, Nullfüllung und Nutzerdaten | [Eigener Fall](examples/mpml.rs) mit reservierter Erweiterung, Nullbytes und Nutzerdaten auf Sequenz- und Bildebene | Zulässige Positionen und Kombinationen vollständig mit den Vorgaben abgleichen. |
+| §§6.4.3 und 6.4.6, Auswahl und Gesamturteil | Zuordnung zur [ersetzten Tabelle 1 aus Amd. 3:2009](https://cdn.standards.iteh.ai/samples/51747/78d94a187f1a4739bf732cf11f20942d/ISO-IEC-13818-4-2004-Amd-3-2009.pdf#page=6) nach Prüfnummer und Verzeichnis | Identität der Varianten und Vorgaben je Fall bestätigen, dann statische und dynamische Einzelurteile zusammenführen. Empfehlungen aus §6.3.8 separat behandeln. |
+
+Der öffentlich einsehbare [Änderungstext](https://cdn.standards.iteh.ai/samples/51747/78d94a187f1a4739bf732cf11f20942d/ISO-IEC-13818-4-2004-Amd-3-2009.pdf#page=7)
+führt auch MCP10 CCETT (10), LEP 11 (11) und NTR Skipped V3 (18) für
+die MP@ML-Prüfung. Sie bleiben trotz der Eingabebefunde im Decoderlauf.
+Beim Abgleich der Tabelleneinträge für MP@ML einschließlich der Teilmengen
+ergeben sich 41 Zuordnungen zu 40 verschiedenen Verzeichnisnamen.
+Teracom VLC4 erscheint unter 8 und 27. Nach Vereinheitlichung von
+Großschreibung und Trennzeichen stimmen 39 Verzeichnisnamen direkt
+überein. Bei TI steht in der Tabelle `TI_c1_2`, im Verzeichnis `TI_cl_2`
+und im Dateinamen wieder die Ziffer 1. Die Zuordnung ist plausibel.
+Der lokale Satz enthält zusätzlich einen Chromatic-Fall und je zwei
+Archive bei Nokia 6 und TCELA 14. Eine Dateianzahl allein belegt daher
+keine vollständige normative Abdeckung.
+
+Die [frühere Fassung des statischen Prüfverfahrens](https://www.normsplash.com/Samples/AS/113172316/AS-NZS-13818.4-2002-en-2.pdf#page=7)
+beschreibt das Einsetzen gleicher Referenzbilder in die Bildspeicher.
+Unsere fortlaufenden Vergleiche lassen dagegen jeden Decoder seine eigenen
+Referenzen verwenden. Wir übernehmen keine numerischen Grenzwerte aus
+der früheren Fassung für die Abnahme von 2004.
+
+## Abnahme der Eingabeströme
+
+**Für keinen Strom ergibt sich aus diesen Prüfungen allein ein vollständiger
+Konformitätsnachweis.** [ISO/IEC 13818-4:2004, §§6.1–6.2](https://cdn.standards.iteh.ai/samples/40092/15a0aeb319344473abe7f78b200ee513/ISO-IEC-13818-4-2004.pdf#page=3)
+behandelt Profil- und Levelgrenzen, zusätzliche Beschränkungen für die
+Codierung, Encoderanforderungen und das Verfahren für den einzelnen Strom.
+Ein Decoder kann auch bei einer Grenzverletzung korrekte Pixel liefern.
+Bei 27 Standardläufen mit Eingabebefund lagen die Pixel im lokalen
+Toleranzbereich von libav.
+
+| Prüfung | Beobachtung im aktuellen Lauf | Grenze der Aussage |
+| --- | --- | --- |
+| [Signalisierung und Profil](examples/mpml/headers.rs) | LEP 11 signalisiert einen reservierten Seitenverhältniscode. | Die Headerprüfung erfasst ausgewählte Grenzen. Vollständige Syntax, Semantik und alle zusätzlichen Encoderbeschränkungen bleiben je Strom abzugleichen. |
+| [Prädiktion nach §7.6](#prädiktionszähler-pro-makroblock) | 771.163 P-Makroblöcke, Maximum 131, keine Überschreitung. | Der Zähler benötigt die Vorgeschichte an derselben Position. Fehlende Historie bleibt sichtbar. |
+| [Makroblocklängen nach §8.2, Tabelle 8-6](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=133) | 1.249.909 explizit codierte MPEG-2-Makroblöcke. 327 in fünf Strömen überschreiten 4.608 Bit, Maximum 9.107 Bit. Keine Zeile hat mehr als zwei Ausnahmen. | Gilt hier für 4:2:0. Die Messung reicht vom Adressinkrement einschließlich Escape bis zum Ende des Makroblocks. Übersprungene Positionen, Slice-Header und Füllbits zählen nicht mit. |
+| [VBV und Rate nach Anhang C](#videopuffer-und-eingangsrate) | Von 37 MPEG-2-Strömen sind sechs ohne Befund, 30 verletzen mindestens eine geprüfte Bedingung, bei einem bleibt das Ergebnis offen. | Signalisierte Zeiten, unbekanntes Anfangsintervall sowie die Behandlung der Zeitquantisierung mit dem Prüfverfahren abgleichen. |
+| MPEG-1-Kompatibilität | Sechs weitere Ströme ohne Befund in den ausgewählten MPEG-1-Prüfungen. | Keine H.262-VBV- oder Makroblocklängenprüfung. Die MPEG-1-Kompatibilität des Decoders ist eine eigene Anforderung. |
+
+Insgesamt melden die ausgewählten Eingabeprüfungen zwölfmal `clear`,
+30-mal `violation` und einmal `indeterminate`. LEP 11 hat zugleich einen
+Profil- und einen VBV-Befund und zählt nur einmal. Die [synthetischen Tests](../tests/intra.rs)
+prüfen unter anderem die dritte Überschreitung in einer auf zwei Slices
+verteilten Zeile und den Neustart der Ausnahmen in der Folgezeile.
+Ein Abbruch ohne belegten Verstoß ergibt `incomplete`. Ein bereits belegter
+Verstoß bleibt sichtbar, auch wenn spätere Prüfungen ausfallen.
 
 ## Prüfmaterial und Lizenzen
 
@@ -492,16 +564,18 @@ Vom Projektstamm aus lassen sich die eigenen Fälle ohne ISO-Material prüfen.
 Die externen GStreamer-Vergleiche erzeugen ihre Eingaben bei jedem Lauf neu.
 
 ```sh
-cargo test --locked --all-features --test mpml --test mpeg1
+cargo test --locked --all-features --test mpml --test mpeg1 --test intra
 cargo test --locked --all-features --test video --test bidirectional
 cargo test --locked --all-features --test refresh --test prediction --test interlaced
 cargo test --locked --all-features --test refresh -- --ignored
 cargo test --locked -p gst-plugin-mpeg2rs --test video_parse --test decoder
 cargo test --locked -p gst-plugin-mpeg2rs --test decoder -- --ignored
+cargo test --locked -p gst-plugin-mpeg2rs --test reference -- --ignored
 cargo test --locked --all-features --test mpeg1_reference -- --ignored
 cargo test --locked -p gst-plugin-mpeg2rs --test mpeg1
 cargo test --locked --release --all-features --lib video::decoder::transform -- --include-ignored --nocapture
 cargo test --locked --release --manifest-path benchmarks/Cargo.toml --example mpml
+python3 -B -m unittest discover -s benchmarks -p test_mpml.py
 cargo run --locked --release --manifest-path benchmarks/Cargo.toml --example mpeg1_conformance
 ```
 
@@ -544,6 +618,8 @@ benötigt. `MAIN_PROFILE` zeigt auf das lokale Verzeichnis mit den Archiven.
 
 ```sh
 cargo build --locked --release --manifest-path benchmarks/Cargo.toml --example mpml
+python3 -B benchmarks/mpml.py "$MAIN_PROFILE" --group regular --check decoder > "${TMPDIR:-/tmp}/mpml-decoder.tsv"
+python3 -B benchmarks/mpml.py "$MAIN_PROFILE" --group regular --check input > "${TMPDIR:-/tmp}/mpml-input.tsv"
 python3 benchmarks/mpml.py "$MAIN_PROFILE" > "${TMPDIR:-/tmp}/mpml-libav.tsv"
 python3 benchmarks/mpml.py "$MAIN_PROFILE" --reference "$ADAPTER" > "${TMPDIR:-/tmp}/mpml-reference.tsv"
 ```
@@ -552,23 +628,44 @@ Der optionale lokale Adapter erhält Eingabe- und Ausgabepfad als zwei
 Argumente. Er muss die sichtbaren Bilddaten in Anzeigereihenfolge als dicht
 gepacktes I420 schreiben. Für MSSG wurden die Ebenen Y, U und V pro Bild
 in dieser Reihenfolge zusammengefügt. Historische Programme isoliert ausführen.
-Die TSV-Ausgabe enthält pro Fall den SHA-256-Wert des Elementarstroms, Status
-und Messwerte. Fehlende Fälle, Fehler und Grenzüberschreitungen ergeben
-Exitcode 1 für den Serienlauf. Das Rust-Programm verwendet die
-Wiedergabeoption und prüft das Profil getrennt. Bei Eingabewarnungen
-meldet es nach vollständiger Decodierung Exitcode 2. Der Serienlauf
-führt dann den Pixelvergleich aus. Bei erfolgreichem Vergleich steht
-`prediction` für eine Überschreitung, `prediction_indeterminate` für
-unvollständige Zählhistorie und `profile` für eine Headerverletzung.
-`vbv` meldet eine Verletzung der Puffer- oder Ratenbedingungen,
-`vbv_indeterminate` einen nicht eindeutig entscheidbaren Fall.
-Bei mehreren Befunden gilt diese Reihenfolge. Die Einzelzähler bleiben
-sichtbar. Decodier- und Pixelfehler haben Vorrang. Die erwarteten
-Anzahlen ersetzen keinen Prüfsummenabgleich.
+Auch die Eingabeprüfung nutzt für die Makroblocksyntax den Decoder.
+Sie ist kein unabhängiger zweiter Parser. Der Serienlauf prüft zuerst
+den Standardmodus. Scheitert er, folgt ein
+gesonderter Versuch mit der Wiedergabeoption. Er kann die Auswertung
+fortsetzen, ohne das ursprüngliche Ergebnis zu überschreiben.
+Die TSV-Spalten `default`, `playback`, `pixels`, `inputs` und `findings`
+ergänzen Dateiname, SHA-256 des Elementarstroms, Kurzstatus und Messwerte.
+Die Pixelspalte gehört zum vollständigen Lauf. `not_run` bedeutet, dass
+kein Vergleich vorliegt. Eine unbrauchbare Referenz (`reference_error`)
+bleibt von einer gemessenen Abweichung (`mismatch`) und einem Fehler im
+Prüfaufbau (`harness`) unterscheidbar.
+
+| Option | Lokale Erfolgskriterien pro Datei | Erfüllt im regulären Satz |
+| --- | --- | ---: |
+| `--check decoder` | Standardmodus vollständig und Pixelvergleich im Toleranzbereich, unabhängig von Eingabebefunden | 38 von 43 |
+| `--check input` | Ausgewählte Prüfungen vollständig und ohne Befund, ohne externe Referenz | 12 von 43 |
+| `--check both` (Vorgabe) | Beide Bedingungen | 10 von 43 |
+
+Der Serienlauf liefert Exitcode 1, wenn eine Datei das gewählte Kriterium
+verfehlt oder die Anzahl in einer gewählten Gruppe abweicht. Die Vorgabe
+`--group all` erwartet 43 reguläre und fünf gesonderte Fälle. Mit
+`--group regular` oder `--group twilight_zone` lässt sich jede Gruppe
+einzeln prüfen. Die Anzahl ersetzt keinen Prüfsummenabgleich.
+
+Das Rust-Programm nutzt ohne `--strict` die Wiedergabeoption. Exitcode 2
+kennzeichnet eine vollständige Decodierung mit Eingabebefunden und
+gegebenenfalls bestandenem Pixelvergleich. Bei Decodier- oder
+Vergleichsfehlern liefert es 1. `input_findings` führt alle Befunde auf.
+`prediction`, `macroblock_bits`, `profile` und `vbv` betreffen
+Prädiktion, Bitlängen, Header und Puffer oder Rate. `prediction_indeterminate`
+und `vbv_indeterminate` kennzeichnen nicht entscheidbare Prüfungen.
+Ein sicherer Verstoß hat im Gesamtstatus Vorrang vor offenen Befunden.
+
 Einzelne Dateien prüft das [Rust-Programm](examples/mpml.rs) auch direkt.
 
 ```sh
 benchmarks/target/release/examples/mpml input.m2v
+benchmarks/target/release/examples/mpml --strict input.m2v
 benchmarks/target/release/examples/mpml --vbv-details input.m2v
 benchmarks/target/release/examples/mpml input.m2v reference.i420 3 0.10
 ```

@@ -576,8 +576,25 @@ impl Verifier {
         }
     }
 
+    pub(super) fn has_indeterminate(&self) -> bool {
+        self.combined.indeterminate != 0
+    }
+
+    // On early abort, do not impose end-of-sequence constraints on the
+    // pending picture. Only retain failures already forced by the prefix.
+    fn prefix_violation(&self) -> bool {
+        self.active.as_ref().is_some_and(|check| {
+            check.invalid.is_some_and(|e| !e.uncertain)
+                || check.models.iter().all(|model| {
+                    model.failure.is_some_and(|e| !e.uncertain)
+                        || matches!(&model.input, Input::Explicit(e)
+                            if e.rate_issue.is_some() || e.occupancy_issue.is_some())
+                })
+        })
+    }
+
     pub(super) fn warning(&self) -> Option<&'static str> {
-        if self.combined.violations != 0 {
+        if self.combined.violations != 0 || self.prefix_violation() {
             Some("vbv")
         } else if self.combined.indeterminate != 0 {
             Some("vbv_indeterminate")
@@ -587,6 +604,9 @@ impl Verifier {
     }
 
     pub(super) fn print(&self) {
+        if self.prefix_violation() {
+            println!("vbv_prefix_violation=1");
+        }
         println!(
             "vbv_ffff_aus={} vbv_explicit_aus={} vbv_skipped_mpeg1_aus={} vbv_passed={} vbv_violations={} vbv_indeterminate={}",
             self.full,

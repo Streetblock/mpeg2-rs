@@ -558,6 +558,33 @@ beim ersten MPEG-2-P-Bild ein Raster mit drei Byte je Makroblock an.
 Bei 720 × 576 sind das 45 × 36 × 3 = 4.860 Byte. Die Kapazität bleibt
 für die nächsten Bilder erhalten.
 
+### Optionale Messung der Makroblocklängen
+
+Auf denselben drei selbst erzeugten Eingaben haben wir den Stand
+`129af03` mit der [Längenmessung](../src/video/decoder/counts.rs)
+verglichen. Die Spalten vergleichen jeweils denselben Modus vor und
+nach der Änderung. Bei aktiver Prüfung zählte der Ausgangsstand die
+Prädiktionen. Der neue Stand ermittelt zusätzlich die Bitlängen.
+Auf CPU 6 wechselte die Reihenfolge der vier Varianten. Wir verwendeten
+pro Prozess den Median aus sieben Durchläufen und berichten den Median
+der zwölf paarweisen Änderungen des Durchsatzes. In Klammern steht
+die mediane absolute Abweichung in Prozentpunkten.
+
+| Eingabe | Prüfung aus | Prüfung an |
+| --- | ---: | ---: |
+| MPEG-2 progressiv, 300 Bilder | +1,85 % (7,36) | −0,07 % (3,54) |
+| MPEG-2 mit Zeilensprung, 300 Bilder | −6,89 % (10,73) | −0,10 % (8,17) |
+| MPEG-1 progressiv, 60 Bilder | +0,93 % (2,57) | +0,17 % (2,94) |
+
+Die Streuung war in allen sechs Vergleichen größer als die gemessene
+Änderung. Beim Zeilensprung wechselte das Vorzeichen gegenüber einem
+ersten Lauf mit sechs Paaren. Damit lässt sich weder ein Geschwindigkeitsgewinn
+noch ein kleiner Verlust zuverlässig beziffern. Alle Bildprüfsummen blieben
+gleich. Auf Linux x86-64 wuchs `Decoder` von 472 auf 488 Byte und
+`DisplayDecoder<()>` von 536 auf 552 Byte. Die Längenmessung verwendet
+keinen zusätzlichen Heap. Der paarweise Median der Änderung des maximalen
+residenten Speichers lag pro Variante zwischen −0,07 % und +0,24 %.
+
 ### Frühere Vergleichsmessung mit Teststrom A (nur I-Bilder)
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen

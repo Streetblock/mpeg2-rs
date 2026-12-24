@@ -204,8 +204,13 @@ fn prediction_counts_follow_coded_fields_across_ip_and_pp_pairs() {
             } else {
                 d.push(&a, ()).unwrap();
                 assert_eq!(d.prediction_counts().unwrap(), PredictionCounts::default());
+                assert_eq!(d.macroblock_bits().unwrap().coded, 1);
                 d.push(&b, ()).unwrap();
             }
+            assert_eq!(
+                d.macroblock_bits().unwrap().coded,
+                if bundled { 2 } else { 1 }
+            );
             assert_eq!(
                 d.prediction_counts().unwrap(),
                 PredictionCounts {
@@ -508,6 +513,7 @@ fn paired_buffers_are_atomic_and_never_combine_multiple_frames() {
     ] {
         assert!(d.push(&invalid, 4).is_err());
         assert_eq!(d.prediction_counts(), Some(Default::default()));
+        assert_eq!(d.macroblock_bits(), Some(Default::default()));
         assert_eq!(d.pending_field(), None);
         assert_eq!(d.pending(), Some(&3));
     }

@@ -24,6 +24,27 @@ fn three() -> Vec<u8> {
 }
 
 #[test]
+fn bit_lengths_include_address_escapes_but_exclude_skipped_positions() {
+    let mut dec = Decoder::new().check_prediction_counts();
+    dec.decode(&three()).unwrap();
+    dec.decode(&predicted(&[COPY, "011 001 1 1"])).unwrap();
+    let lengths = dec.macroblock_bits().unwrap();
+    assert_eq!((lengths.coded, lengths.maximum), (2, 8));
+    assert_eq!(dec.prediction_counts().unwrap().macroblocks, 3);
+
+    let mut wide = sequence(560, 16);
+    wide.extend(picture(1, &["01000 0", &["1 1", FLAT].concat().repeat(35)]));
+    dec.decode(&wide).unwrap();
+    dec.decode(&predicted(&[COPY, "00000001000", COPY]))
+        .unwrap();
+    let lengths = dec.macroblock_bits().unwrap();
+    assert_eq!((lengths.coded, lengths.maximum), (2, 17));
+    assert_eq!(dec.prediction_counts().unwrap().macroblocks, 35);
+    dec.reset();
+    assert_eq!(dec.macroblock_bits(), Some(Default::default()));
+}
+
+#[test]
 fn prediction_limit_distinguishes_skip_zero_motion_and_intra_at_the_same_position() {
     let mut dec = Decoder::new().check_prediction_counts();
     dec.decode(&three()).unwrap();

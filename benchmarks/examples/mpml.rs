@@ -13,6 +13,13 @@ mod vbv;
 
 #[derive(Default)]
 struct Stats {
+    strict: bool,
+    complete: bool,
+    mismatch: bool,
+    explicit_macroblocks: u64,
+    max_macroblock_bits: u32,
+    long_macroblocks: u64,
+    length_violations: u64,
     coded: usize,
     fields: usize,
     frames: usize,
@@ -44,17 +51,49 @@ impl Stats {
         self.prediction_indeterminate += u64::from(counts.indeterminate);
     }
 
-    // Keep diagnostics independent even if one stream has multiple issues.
-    // The batch runner uses this primary status only after a complete decode.
+    // Keep simultaneous findings. A definite violation takes precedence
+    // over missing history only for the legacy, single-warning status.
+    fn findings(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.prediction_violations > 0, "prediction"),
+            (self.length_violations > 0, "macroblock_bits"),
+            (self.headers > 0, "profile"),
+            (self.vbv.warning() == Some("vbv"), "vbv"),
+            (
+                self.prediction_indeterminate > 0,
+                "prediction_indeterminate",
+            ),
+            (self.vbv.has_indeterminate(), "vbv_indeterminate"),
+        ]
+        .into_iter()
+        .filter_map(|(present, name)| present.then_some(name))
+    }
+
     fn input_warning(&self) -> Option<&'static str> {
-        if self.prediction_violations != 0 {
-            Some("prediction")
-        } else if self.prediction_indeterminate != 0 {
-            Some("prediction_indeterminate")
-        } else if self.headers != 0 {
-            Some("profile")
+        self.findings().next()
+    }
+
+    fn input_status(&self) -> &'static str {
+        match self.input_warning() {
+            Some("prediction_indeterminate" | "vbv_indeterminate") if self.complete => {
+                "indeterminate"
+            }
+            Some("prediction_indeterminate" | "vbv_indeterminate") => "incomplete",
+            Some(_) => "violation",
+            None if self.complete => "clear",
+            None => "incomplete",
+        }
+    }
+
+    fn pixel_status(&self, compared: bool, success: bool) -> &'static str {
+        if !self.complete || !compared {
+            "not_run"
+        } else if success {
+            "passed"
+        } else if self.mismatch {
+            "mismatch"
         } else {
-            self.vbv.warning()
+            "reference_error"
         }
     }
 }
@@ -105,12 +144,13 @@ fn run<R: Read>(
     mut reference: Option<Reference<R>>,
     stats: &mut Stats,
 ) -> Result<(), String> {
-    // Measure reconstruction even when the aspect code is reserved. The
-    // separate profile check below still fails the overall verdict.
-    let mut parser = Parser::new().allow_reserved_aspect_ratio();
-    let mut decoder = DisplayDecoder::new()
-        .allow_reserved_aspect_ratio()
-        .check_prediction_counts();
+    let mut parser = Parser::new();
+    let mut decoder = DisplayDecoder::new().check_prediction_counts();
+    if !stats.strict {
+        parser = parser.allow_reserved_aspect_ratio();
+        decoder = decoder.allow_reserved_aspect_ratio();
+    }
+    let mut reference_error = None;
     let mut offset = 0;
     let mut group = 0;
     let mut last = None;
@@ -130,8 +170,12 @@ fn run<R: Read>(
                 ));
             }
             last = Some((epoch, tag));
-            if let Some(r) = &mut reference {
-                r.compare(frame, stats)?;
+            // A short or unreadable oracle must not truncate input checks.
+            if let Some(r) = &mut reference
+                && let Err(error) = r.compare(frame, stats)
+            {
+                reference_error = Some(error);
+                reference = None;
             }
             match frame.picture.coding_type {
                 kind @ 1..=4 => stats.kinds[usize::from(kind - 1)] += 1,
@@ -172,12 +216,14 @@ fn run<R: Read>(
             stats.headers += 1;
         }
         let tag = (group, unit.picture.temporal_reference);
-        if let Some((tag, frame)) = decoder
-            .push(coded, tag)
-            .map_err(|e| format!("byte {offset}, AU {}: {e:?}", stats.coded))?
-        {
-            emit(tag, frame, stats)?;
-        }
+        stats.vbv.push(unit, offset, stats.coded);
+        // Even a missing reference or a presentation error can leave
+        // complete syntax diagnostics for the current coded picture.
+        let output = match decoder.push(coded, tag) {
+            Ok(Some((tag, frame))) => emit(tag, frame, stats),
+            Ok(None) => Ok(()),
+            Err(e) => Err(format!("byte {offset}, AU {}: {e:?}", stats.coded)),
+        };
         // §7.6 counts belong to the coded AU, including a first field.
         // The frame just emitted may be an earlier reference picture.
         stats.record_predictions(
@@ -186,7 +232,14 @@ fn run<R: Read>(
                 .ok_or("missing prediction_count report")?,
             offset,
         );
-        stats.vbv.push(unit, offset, stats.coded);
+        let lengths = decoder
+            .macroblock_bits()
+            .ok_or("missing macroblock bit lengths")?;
+        stats.explicit_macroblocks += u64::from(lengths.coded);
+        stats.max_macroblock_bits = stats.max_macroblock_bits.max(lengths.maximum);
+        stats.long_macroblocks += u64::from(lengths.over_limit);
+        stats.length_violations += u64::from(lengths.violations);
+        output?;
         stats.coded += 1;
         stats.fields += usize::from(unit.picture.picture_structure != 3);
         offset += unit.size;
@@ -211,11 +264,16 @@ fn run<R: Read>(
     {
         return Err("missing or extra frame".into());
     }
+    stats.complete = true;
+    if let Some(error) = reference_error {
+        return Err(error);
+    }
     if let Some(mut r) = reference {
         if r.input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
             return Err("extra reference bytes after final frame".into());
         }
         if let Some(why) = r.failed {
+            stats.mismatch = true;
             return Err(why);
         }
     }
@@ -224,8 +282,18 @@ fn run<R: Read>(
 
 fn execute() -> Result<ExitCode, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let details = args.first().is_some_and(|s| s == "--vbv-details");
-    let args = &args[usize::from(details)..];
+    let mut stats = Stats::default();
+    let mut args = args.as_slice();
+    while let Some((flag, rest)) = args.split_first() {
+        if flag == "--vbv-details" {
+            stats.vbv.details = true;
+        } else if flag == "--strict" {
+            stats.strict = true;
+        } else {
+            break;
+        }
+        args = rest;
+    }
     let reference = match args {
         [_] => None,
         [_, path, peak, mean] => {
@@ -247,13 +315,11 @@ fn execute() -> Result<ExitCode, String> {
         }
         _ => {
             return Err(
-                "usage: mpml [--vbv-details] INPUT.m2v [REFERENCE.i420 MAX_PEAK MAX_PLANE_MAE]"
+                "usage: mpml [--strict] [--vbv-details] INPUT.m2v [REFERENCE.i420 MAX_PEAK MAX_PLANE_MAE]"
                     .into(),
             );
         }
     };
-    let mut stats = Stats::default();
-    stats.vbv.details = details;
     let mut data = Vec::new();
     // Bound a single local test case independently of the parser's AU cap.
     const MAX: u64 = 128 * 1024 * 1024;
@@ -276,6 +342,13 @@ fn execute() -> Result<ExitCode, String> {
         stats.prediction_violations,
         stats.prediction_indeterminate
     );
+    println!(
+        "coded_macroblocks={} maximum_macroblock_bits={} macroblocks_over_limit={} macroblock_bit_violations={}",
+        stats.explicit_macroblocks,
+        stats.max_macroblock_bits,
+        stats.long_macroblocks,
+        stats.length_violations
+    );
     stats.vbv.print();
     if compared {
         println!(
@@ -283,6 +356,23 @@ fn execute() -> Result<ExitCode, String> {
             stats.worst_peak, stats.worst_mean
         );
     }
+    let findings = stats.findings().collect::<Vec<_>>().join(",");
+    println!(
+        "decoder_mode={} decoding={} input_checks={} input_findings={} pixels={}",
+        if stats.strict { "default" } else { "playback" },
+        if stats.complete {
+            "complete"
+        } else {
+            "incomplete"
+        },
+        stats.input_status(),
+        if findings.is_empty() {
+            "none"
+        } else {
+            &findings
+        },
+        stats.pixel_status(compared, result.is_ok())
+    );
     result?;
     // Exit 2 lets the batch runner compare pixels despite input warnings.
     // A decoding or comparison error above always takes priority.
@@ -381,6 +471,96 @@ mod tests {
         assert!(error.contains("frame 0 Y"), "{error}");
         assert_eq!(stats.vbv.warning(), Some("vbv"));
         assert_eq!(stats.input_warning(), Some("profile"));
+        assert_eq!(stats.findings().collect::<Vec<_>>(), ["profile", "vbv"]);
+        assert_eq!(stats.input_status(), "violation");
+        assert_eq!(stats.pixel_status(true, false), "mismatch");
+        assert!(stats.complete);
+    }
+
+    #[test]
+    fn incomplete_decode_keeps_proven_findings_without_assuming_sequence_end() {
+        let mut coded = small_buffer_key();
+        coded.resize(2049, 0);
+        coded.extend([0, 0, 1, 0, 0]);
+        let mut stats = Stats::default();
+        assert!(run::<&[u8]>(&coded, None, &mut stats).is_err());
+        assert!(!stats.complete);
+        assert_eq!(stats.input_warning(), Some("vbv"));
+        assert_eq!(stats.input_status(), "violation");
+
+        let mut stats = Stats::default();
+        let coded = [refresh::sequence(), refresh::copy(0)].concat();
+        assert!(run::<&[u8]>(&coded, None, &mut stats).is_err());
+        assert_eq!(stats.explicit_macroblocks, 2);
+        assert_eq!(stats.prediction_indeterminate, 2);
+        assert_eq!(stats.input_status(), "incomplete");
+
+        // The third AU exposes the presentation gap in the previous one.
+        // Its own P-picture syntax was already completely decoded.
+        let coded = [refresh::key(), refresh::copy(2), refresh::copy(3)].concat();
+        let mut stats = Stats::default();
+        let error = run::<&[u8]>(&coded, None, &mut stats).unwrap_err();
+        assert!(error.contains("temporal_reference"), "{error}");
+        assert_eq!(
+            (stats.prediction_macroblocks, stats.explicit_macroblocks),
+            (4, 6)
+        );
+        assert_eq!(stats.input_status(), "incomplete");
+    }
+
+    #[test]
+    fn short_reference_does_not_stop_later_input_checks() {
+        let mut coded = refresh::key();
+        coded.extend(refresh::copy(1));
+        coded.extend(refresh::copy(2));
+        let bad = Reference {
+            input: &[0; 1][..],
+            peak: 0,
+            mean: 0.0,
+            failed: None,
+        };
+        let mut stats = Stats::default();
+        assert!(run(&coded, Some(bad), &mut stats).is_err());
+        assert_eq!((stats.frames, stats.explicit_macroblocks), (3, 6));
+        assert_eq!(stats.input_status(), "clear");
+        assert_eq!(stats.pixel_status(true, false), "reference_error");
+    }
+
+    #[test]
+    fn reserved_aspect_is_playback_only() {
+        let mut coded = KEY.to_vec();
+        coded[7] = 0x83;
+        let mut strict = Stats {
+            strict: true,
+            ..Stats::default()
+        };
+        assert!(run::<&[u8]>(&coded, None, &mut strict).is_err());
+        assert!(!strict.complete);
+        assert_eq!(strict.input_status(), "incomplete");
+        let mut playback = Stats::default();
+        run::<&[u8]>(&coded, None, &mut playback).unwrap();
+        assert!(playback.complete);
+        assert_eq!(playback.input_status(), "violation");
+        assert_eq!(playback.input_warning(), Some("profile"));
+        assert_eq!(playback.pixel_status(false, true), "not_run");
+    }
+
+    #[test]
+    fn skip_zero_stuffing_user_data_and_unknown_extensions() {
+        let mut coded = KEY.to_vec();
+        for at in [39, 22] {
+            coded.splice(
+                at..at,
+                [0, 0, 0, 1, 0xb5, 0xf0, 0x11, 0, 0, 1, 0xb2, 0xab, 0xcd, 0],
+            );
+        }
+        let mut stats = Stats {
+            strict: true,
+            ..Stats::default()
+        };
+        run::<&[u8]>(&coded, None, &mut stats).unwrap();
+        assert_eq!((stats.frames, stats.explicit_macroblocks), (1, 1));
+        assert_eq!(stats.input_status(), "clear");
     }
 
     #[test]
@@ -437,6 +617,14 @@ mod tests {
         );
         assert_eq!(stats.prediction_macroblocks, 2);
         assert_eq!(stats.input_warning(), Some("prediction_indeterminate"));
+        stats.complete = true;
+        assert_eq!(stats.input_status(), "indeterminate");
+        stats.length_violations = 1;
+        assert_eq!(stats.input_status(), "violation");
+        assert_eq!(
+            stats.findings().collect::<Vec<_>>(),
+            ["macroblock_bits", "prediction_indeterminate"]
+        );
     }
 
     #[test]

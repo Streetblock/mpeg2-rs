@@ -1,5 +1,5 @@
 //! Presentation order for H.262 frames and paired fields (§6.1.1, Annex C).
-use super::{DecodeError, Decoder, Frame, PictureInfo, PredictionCounts};
+use super::{DecodeError, Decoder, Frame, MacroblockBits, PictureInfo, PredictionCounts};
 
 /// Decode in coded order and borrow frames in display order.
 ///
@@ -84,6 +84,18 @@ impl<T> DisplayDecoder<T> {
     /// older frame or no frame. Draining output leaves this report intact.
     pub fn prediction_counts(&self) -> Option<PredictionCounts> {
         self.decoder.prediction_counts()
+    }
+
+    /// See [`Decoder::macroblock_bits`]. This follows the coded input, even
+    /// when a different frame is returned in display order.
+    ///
+    /// ```
+    /// use mpeg2::video::DisplayDecoder;
+    /// let decoder = DisplayDecoder::<()>::new().check_prediction_counts();
+    /// assert_eq!(decoder.macroblock_bits().unwrap().coded, 0);
+    /// ```
+    pub fn macroblock_bits(&self) -> Option<MacroblockBits> {
+        self.decoder.macroblock_bits()
     }
 
     /// Discard headers, references and delayed output, retaining capacity.

@@ -71,6 +71,7 @@ fn own_ipb_and_d_streams_match_all_samples_and_display_tags() {
                 check(tag, frame);
             }
             assert_eq!(decoder.prediction_counts(), Some(Default::default()));
+            assert_eq!(decoder.macroblock_bits(), Some(Default::default()));
             if unit.picture.coding_type == 4 {
                 assert!(decoder.pending().is_none());
             }

@@ -37,8 +37,13 @@ fn prediction_counts_follow_coded_references_and_ignore_b_pictures() {
     assert!(d.push(&sample(), 0).unwrap().is_none());
     assert_eq!(d.push(&plus(), 3).unwrap().unwrap().0, 0);
     assert_eq!(d.prediction_counts().unwrap().maximum, 1);
+    // The returned frame is the older I-picture, but the syntax report
+    // already covers the P-picture (address, type, CBP, level and EOB).
+    assert_eq!(d.macroblock_bits().unwrap().maximum, 11);
     assert_eq!(d.push(&b(BOTH), 1).unwrap().unwrap().0, 1);
     assert_eq!(d.prediction_counts(), Some(Default::default()));
+    let lengths = d.macroblock_bits().unwrap();
+    assert_eq!((lengths.coded, lengths.maximum), (1, 7));
     assert_eq!(d.push(&plus(), 6).unwrap().unwrap().0, 3);
     assert_eq!(d.prediction_counts().unwrap().maximum, 2);
     assert_eq!(d.drain().unwrap().0, 6);

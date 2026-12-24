@@ -1,10 +1,57 @@
 //! Hand-built I pictures, independent of the VLC tables and transform code.
 #![cfg(feature = "alloc")]
 
-use mpeg2::video::{DecodeError, IntraDecoder};
+use mpeg2::video::{DecodeError, Decoder, IntraDecoder, MacroblockBits};
 
 mod pictures;
 use pictures::{CODING, DC, FLAT, INTRA, pack, picture, sample, sequence};
+
+#[test]
+fn macroblock_exceptions_are_per_row_across_slice_boundaries() {
+    // Six DC codes, 6 × 32 escape-coded AC levels and six EOBs = 4636 bits.
+    let mut long = String::new();
+    for block in 0..6 {
+        long.push_str(if block < 4 { "100" } else { "00" });
+        long.push_str(&"000001 000000 000001101011".repeat(32));
+        long.push_str("10");
+    }
+    let mut data = sequence(48, 32);
+    data.extend(picture(1, &["00010 0 1 1", &long, "1 1", &long]));
+    // The third address starts a new slice in the same row. The three
+    // address bits and the intra flag count, the slice header does not.
+    data.extend([0, 0, 1, 1]);
+    data.extend(pack(&["00010 0 010 1", &long]));
+    let partial = data.len();
+    data.extend([0, 0, 1, 2]);
+    data.extend(pack(&["00010 0 1 1", &long, "1 1", &long, "1 1", FLAT]));
+
+    let mut ordinary = Decoder::new();
+    let mut checked = Decoder::new().check_prediction_counts();
+    let reference = ordinary.decode(&data).unwrap();
+    let frame = checked.decode(&data).unwrap();
+    for (plane, expected) in [
+        (frame.y, reference.y),
+        (frame.cb, reference.cb),
+        (frame.cr, reference.cr),
+    ] {
+        assert_eq!(plane.data(), expected.data());
+    }
+    assert_eq!(ordinary.macroblock_bits(), None);
+    assert_eq!(
+        checked.macroblock_bits(),
+        Some(MacroblockBits {
+            coded: 6,
+            maximum: 4640,
+            over_limit: 5,
+            violations: 1,
+        })
+    );
+    assert_eq!(
+        checked.decode(&data[..partial]).unwrap_err(),
+        DecodeError::Coverage
+    );
+    assert_eq!(checked.macroblock_bits(), Some(MacroblockBits::default()));
+}
 
 #[test]
 fn prediction_continues_across_macroblocks_and_restarts_at_each_slice() {

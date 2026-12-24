@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 mod counts;
-pub use counts::{PredictionCounts, PredictionPosition};
+pub use counts::{MacroblockBits, PredictionCounts, PredictionPosition};
 mod display;
 pub use display::DisplayDecoder;
 mod motion;
@@ -228,7 +228,7 @@ impl Decoder {
         Self::default()
     }
 
-    /// Enable H.262 §7.6 prediction count diagnostics from this point on.
+    /// Enable H.262 §7.6 prediction counts and §8.2 macroblock bit lengths.
     /// Configure before feeding pictures to include their history. A violation
     /// never suppresses a decoded frame. Storage is allocated on the first
     /// MPEG-2 P-picture and retained across resets.
@@ -258,6 +258,19 @@ impl Decoder {
         self.counts.as_ref().map(|counts| counts.report)
     }
 
+    /// Bit lengths for the last input, or `None` if diagnostics are disabled.
+    /// Counts complete MPEG-2 pictures, including both fields when supplied
+    /// together. A fresh report or an MPEG-1 input has all counts set to zero.
+    ///
+    /// ```
+    /// use mpeg2::video::{Decoder, MacroblockBits};
+    /// let decoder = Decoder::new().check_prediction_counts();
+    /// assert_eq!(decoder.macroblock_bits(), Some(MacroblockBits::default()));
+    /// ```
+    pub fn macroblock_bits(&self) -> Option<MacroblockBits> {
+        self.counts.as_ref().map(|counts| counts.bits)
+    }
+
     /// Keep reserved MPEG-2 aspect codes as unknown, as in
     /// [`Parser::allow_reserved_aspect_ratio`]. This survives a reset.
     #[must_use]
@@ -285,6 +298,7 @@ impl Decoder {
     fn clear_report(&mut self) {
         if let Some(counts) = &mut self.counts {
             counts.report = PredictionCounts::default();
+            counts.bits = MacroblockBits::default();
         }
     }
 
@@ -515,6 +529,8 @@ impl Decoder {
         let (pixels, damage) = target.split_at_mut(bytes);
         let (y, chroma) = pixels.split_at_mut(luma);
         let (cb, cr) = chroma.split_at_mut(luma / 4);
+        let mut lengths = counts::BitLengths::default();
+        let bit_lengths = self.counts.is_some().then_some(&mut lengths);
         let count_slots = match &mut self.counts {
             Some(counts) if unit.mpeg1.is_none() && pic.coding_type == 2 => {
                 Some(counts.prepare(columns * rows, have_latest || resume || first.is_some())?)
@@ -525,6 +541,7 @@ impl Decoder {
             planes: [y, cb, cr],
             references,
             count_slots,
+            bit_lengths,
             refresh: source_map.map(|source| {
                 if first.is_none() {
                     // Intra blocks have no dependencies. Inter prediction
@@ -557,6 +574,7 @@ impl Decoder {
         if let Some(counts) = &mut self.counts
             && unit.mpeg1.is_none()
         {
+            counts.bits.merge(lengths.report);
             match pic.coding_type {
                 1 => counts.intra(),
                 2 => counts.finish(pic, columns, first.is_some()),
@@ -717,6 +735,7 @@ struct Surface<'a> {
     planes: [&'a mut [u8]; 3],
     references: [Option<[&'a [u8]; 3]>; 2],
     count_slots: Option<&'a mut [counts::Slot]>,
+    bit_lengths: Option<&'a mut counts::BitLengths>,
     refresh: Option<refresh::Maps<'a>>,
     use_first: bool,
     matrices: &'a Matrices,
@@ -832,6 +851,7 @@ impl Surface<'_> {
         let initial_dc = [128i32 << pic.intra_dc_precision; 3];
         let mut dc = initial_dc;
         let mut predictors = Predictors::default();
+        let mut address_start = bits.pos;
         let mut column = vlc::address::<MPEG1>(&mut bits)? - 1;
         // The first increment locates this slice, never a run of skipped
         // macroblocks. H.262 §6.1.2 ends a slice within the current row.
@@ -909,6 +929,9 @@ impl Surface<'_> {
             if !MPEG1 && let Some(slots) = &mut self.count_slots {
                 slots[self.next].coded(modes.intra);
             }
+            if !MPEG1 && let Some(lengths) = &mut self.bit_lengths {
+                lengths.record(column, bits.pos - address_start);
+            }
             self.next += 1;
             column += 1;
             if bits.at_padding() {
@@ -917,6 +940,7 @@ impl Surface<'_> {
             if self.next >= end {
                 return Err(DecodeError::Coverage);
             }
+            address_start = bits.pos;
             let skipped = vlc::address::<MPEG1>(&mut bits)? - 1;
             if skipped != 0 {
                 if pic.coding_type == 1

@@ -12,8 +12,8 @@ pub use syntax::*;
 mod decoder;
 #[cfg(feature = "alloc")]
 pub use decoder::{
-    DecodeError, Decoder, DisplayDecoder, Frame, IntraDecoder, Plane, PredictionCounts,
-    PredictionPosition,
+    DecodeError, Decoder, DisplayDecoder, Frame, IntraDecoder, MacroblockBits, Plane,
+    PredictionCounts, PredictionPosition,
 };
 
 /// Upper bound on one coded picture, including its leading headers.

@@ -1,9 +1,70 @@
-//! H.262 §7.6. Bitstream conformance depends on co-located macroblocks,
-//! independently of motion vectors and the sample dependencies in refresh.
+//! H.262 §§7.6 and 8.2. Prediction counts follow co-located macroblocks
+//! independently of motion vectors. Bit lengths follow the coded syntax.
 use super::{DecodeError, Picture};
 use alloc::vec::Vec;
 
 const LIMIT: u8 = 132;
+
+/// H.262 §8.2, Table 8-6 bit lengths for the most recent MPEG-2 input.
+/// For 4:2:0, two coded macroblocks per horizontal row may exceed 4608 bits.
+/// See [`super::Decoder::macroblock_bits`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MacroblockBits {
+    /// Explicitly coded macroblocks in I-, P- and B-pictures, excluding skips.
+    pub coded: u16,
+    /// Largest bit length from the address increment (including any escape)
+    /// to the end of the macroblock, excluding slice headers and stuffing.
+    pub maximum: u32,
+    /// Macroblocks larger than 4608 bits, including the permitted exceptions.
+    pub over_limit: u16,
+    /// Macroblocks exceeding 4608 bits after the two exceptions in their row.
+    pub violations: u16,
+}
+
+impl MacroblockBits {
+    // At most a pair of fields per call, together at most 45 × 36 MBs.
+    pub(super) fn merge(&mut self, picture: Self) {
+        self.coded += picture.coded;
+        self.maximum = self.maximum.max(picture.maximum);
+        self.over_limit += picture.over_limit;
+        self.violations += picture.violations;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct BitLengths {
+    pub(super) report: MacroblockBits,
+    over_in_row: u8,
+}
+
+impl BitLengths {
+    pub(super) fn record(&mut self, column: usize, bits: usize) {
+        // Coverage ensures that each row starts with a coded column zero.
+        // Additional slices in this row must retain the exception count.
+        if column == 0 {
+            self.over_in_row = 0;
+        }
+        self.report.coded += 1;
+        self.report.maximum = self.report.maximum.max(bits as u32);
+        if bits > 4608 {
+            self.over_in_row += 1;
+            self.report.over_limit += 1;
+            self.report.violations += u16::from(self.over_in_row > 2);
+        }
+    }
+}
+
+#[test]
+fn exact_limit_does_not_consume_a_row_exception() {
+    let mut lengths = BitLengths::default();
+    for (column, bits) in [4609, 4608, 4609].into_iter().enumerate() {
+        lengths.record(column, bits);
+    }
+    assert_eq!(lengths.report.over_limit, 2);
+    assert_eq!(lengths.report.violations, 0);
+    lengths.record(3, 4609);
+    assert_eq!(lengths.report.violations, 1);
+}
 
 /// Location within a coded P-picture, in macroblock units.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +139,7 @@ impl Slot {
 #[derive(Default)]
 pub(super) struct Tracker {
     pub(super) report: PredictionCounts,
+    pub(super) bits: MacroblockBits,
     slots: Vec<Slot>,
     // None until we observe an anchor. Enabling diagnostics mid-stream
     // must not turn a previously decoded P-picture into a known zero.

@@ -8,9 +8,11 @@ reiner D-Bild-Sequenzen. M5g ermöglicht den Wiedereinstieg über schrittweise
 Intra-Aktualisierung. M5h prüft die Prädiktionszähler pro Makroblock.
 M5i prüft die IDCT mit eigenen Testblöcken und einer rechnerischen Fehlergrenze.
 M5j prüft die Belegung des Videopuffers und die Eingangsrate getrennt.
-Mit dem optionalen Wiedergabemodus von M5f laufen
-alle 43 regulären Prüfströme durch. Die [Abnahme für M5](benchmarks/CONFORMANCE.md)
-bleibt offen.
+Der Standardmodus decodiert 42 der 43 regulären Prüfströme. Mit dem
+optionalen Wiedergabemodus von M5f läuft auch LEP 11 durch.
+Die [Abnahme des Decoders](benchmarks/CONFORMANCE.md#abnahme-des-decoders)
+und die [Bewertung der Eingabeströme](benchmarks/CONFORMANCE.md#abnahme-der-eingabeströme)
+haben getrennte Prüfkriterien. Der formale Nachweis bleibt offen.
 Der Bitwriter für M6 erzeugt bereits die Header
 unserer Testströme. Der TS-Muxer kann parallel entstehen.
 
@@ -202,6 +204,8 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5g · umgesetzt | Schrittweise Intra-Aktualisierung nach Einstieg oder Referenzverlust | Nur vollständige Bilder freigeben, Bildwerte und Zeitstempel nach Wiederaufnahme prüfen |
 | 5h · umgesetzt | Optionale Prädiktionszähler je Makroblock | Grenzfälle 131 und 132 sowie Wechsel zwischen Voll- und Halbbildern prüfen |
 | 5i · Normabgleich offen | Genauigkeit der inversen diskreten Kosinustransformation (IDCT) | Fehlergrenze, DC-Fälle und acht Millionen Testblöcke geprüft. Anhänge A und B von ISO/IEC 23002-1 vollständig abgleichen |
+| 5j · umgesetzt | Videopuffer und Eingangsrate getrennt berechnen | Grenzfälle für die Pufferbelegung, Zeitquantisierung und unterschiedliche Anfangsintervalle prüfen |
+| 5k · umgesetzt | Decoder und Eingaben unabhängig bewerten | Standardmodus, Wiedergabeoption, Bildvergleich, Makroblocklängen und Eingabebefunde getrennt protokollieren |
 
 **M5a · I-Bilder**
 
@@ -364,17 +368,33 @@ Die [Ergebnisse](benchmarks/CONFORMANCE.md#videopuffer-und-eingangsrate)
 trennen Puffergrenzen, Bitrate und Bildvergleich. Die Prüfung läuft
 außerhalb des Decoders und des Plugins.
 
-**Abnahme für M5**
+**M5k · Getrennte Prüfung von Decoder und Eingaben**
 
-1. Die IDCT-Tests mit dem vollständigen Wortlaut von ISO/IEC 23002-1,
-   Anhänge A und B, abgleichen.
-2. Die [nachgerechneten VBV-Befunde](benchmarks/CONFORMANCE.md#nachprüfung-der-beiden-pufferverletzungen)
-   für MCP10 CCETT und NTR Skipped V3 mit den Testvorgaben abgleichen.
-   Die Quantisierung der Zeitwerte und die sieben mehrdeutigen
-   Anfangsintervalle anhand der maßgeblichen Prüfverfahren klären.
-3. Die anwendbaren Verfahren und Toleranzen je Testvektor abgleichen.
-   Bildzahl, Reihenfolge, Y, Cb und Cr je Bild und die Zeitstempel der
-   GStreamer-Ausgabe getrennt prüfen.
+Die folgenden Listen trennen den implementierten Prüfablauf von der
+noch offenen formalen Abnahme.
+
+**Abnahme des Decoders nach ISO/IEC 13818-4, §§6.3–6.4**
+
+- [x] [Serienlauf](benchmarks/mpml.py) mit `--check decoder` trennt Standardmodus,
+  Diagnoselauf und Pixelvergleich. Alle vorgeschriebenen Fälle bleiben
+  unabhängig von Eingabebefunden in der Auswertung.
+- [ ] Zuordnung der Testvarianten und die Verfahren und Toleranzen je Fall
+  bestätigen. Statische Prüfung mit gleichen Referenzbildern durchführen.
+  IDCT-Tests mit ISO/IEC 23002-1, Anhänge A und B, abgleichen.
+- [ ] Dynamische Prüfung mit kontrollierter Zufuhr und tatsächlichen
+  Ausgabeterminen einschließlich Feldreihenfolge und Wiederholungen
+  durchführen. Die GStreamer-Zeitstempel separat gegenprüfen.
+
+**Bewertung der Eingabeströme nach ISO/IEC 13818-4, §§6.1–6.2**
+
+- [x] `--check input` prüft ausgewählte Profilgrenzen, Prädiktionszähler,
+  Makroblocklängen und VBV ohne externe Bildreferenz. Verstöße und
+  unbestimmte Befunde bleiben nebeneinander sichtbar.
+- [ ] Vollständige Syntax-, Semantik- und Encoderbeschränkungen je Strom
+  abgleichen. Die [Pufferbefunde](benchmarks/CONFORMANCE.md#nachprüfung-der-beiden-pufferverletzungen)
+  für MCP10 CCETT und NTR Skipped V3, die sieben mehrdeutigen
+  Anfangsintervalle und die Quantisierung der Zeitwerte anhand der
+  anwendbaren Testvorgaben bewerten.
 
 ### M6 · Encoder
 

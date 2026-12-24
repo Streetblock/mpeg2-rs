@@ -279,6 +279,15 @@ positions where the verdict is still indeterminate. Counts saturate at 132.
 The optional grid uses up to 4,860 bytes at 720 × 576. Normal playback
 does not allocate it.
 
+The same opt-in enables `macroblock_bits()` for MPEG-2 I, P and B pictures.
+It counts explicitly coded macroblocks, their maximum bit length, the number
+over 4,608 bits and the number beyond the two exceptions per horizontal row
+allowed for 4:2:0 by [H.262 §8.2, Table 8-6](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=133).
+Extra slices in a row share that allowance. Skipped positions have no
+coded length. The report uses fixed storage and does not change pixel output.
+The [local conformance report](benchmarks/CONFORMANCE.md) separates
+decoder output and timing from these input checks and the VBV model.
+
 ## GStreamer plugin
 
 The separate `gst-plugin-mpeg2rs` package builds the `mpeg2rs` plugin. Its
