@@ -1,6 +1,6 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5l. Die formale Konformität ist für den Decoder
+**Stand 24. Dezember 2026, M5m. Die formale Konformität ist für den Decoder
 und für die einzelnen Eingabeströme getrennt zu beurteilen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
@@ -30,7 +30,7 @@ anwendbarer Berichtigungen und die unten genannten Messungen.
 | Anforderung | Vorhandener Nachweis | Noch zu prüfen |
 | --- | --- | --- |
 | §§6.3.1–2, 6.4.1 und 6.4.4, Rechengenauigkeit | [Sollwerte für eigene Blöcke](../tests/intra.rs), [IDCT-Statistik und Fehlergrenze](#genauigkeit-der-idct), [statischer Vergleich](#statische-prüfung-mit-kontrollierten-referenzbildern) | Vollständig unabhängigen Referenzdecoder mit denselben Ankern verwenden. Fehlerschranken je Fall und ISO/IEC 23002-1, Anhänge A und B, vollständig abgleichen. |
-| §§6.3.3, 6.4.2 und 6.4.5, Ausgabe und Zeitverhalten | Bildanzahl, Reihenfolge, Entleerung, [Zeitstempel aus TS](../gstreamer/tests/reference.rs) und [Halbbilder](../tests/interlaced.rs) | Dynamischer Test bei kontrollierter Zufuhr mit gemessenen Ausgabezeitpunkten, Feldparität und Wiederholungen nach [H.262 §7.12](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=127). Die VBV-Rechnung misst keine Ausgabetermine. |
+| §§6.3.3, 6.4.2 und 6.4.5, Ausgabe und Zeitverhalten | [Dynamische Prüfung](#dynamische-prüfung-der-bildausgabe) mit kontrollierter Zufuhr, gemessenen Übergabezeiten, Feldfolge und Wiederholungen. Separater Vergleich der [Zeitstempel aus TS](../gstreamer/tests/reference.rs). | Messpunkte, Datenzufuhr und Zeitgrenzen je Fall mit §6.4.5 abgleichen. Einzelne Anzeigezeitpunkte von Halbbildern und Wiederholungen am geforderten Ausgang prüfen. |
 | §§6.3.4–5, MPEG-1 und Profilhierarchie | [Eigene MPEG-1-Fälle](../tests/mpeg1.rs) sowie [MP@LL, SP@ML und MP@ML](../tests/mpml.rs) | Die anwendbaren Fälle jeder Teilmenge mit dem vorgeschriebenen Verfahren auswerten. |
 | §§6.3.6–7, Erweiterungen, Nullfüllung und Nutzerdaten | [Eigener Fall](examples/mpml.rs) mit reservierter Erweiterung, Nullbytes und Nutzerdaten auf Sequenz- und Bildebene | Zulässige Positionen und Kombinationen vollständig mit den Vorgaben abgleichen. |
 | §§6.4.3 und 6.4.6, Auswahl und Gesamturteil | Zuordnung zur [ersetzten Tabelle 1 aus Amd. 3:2009](https://cdn.standards.iteh.ai/samples/51747/78d94a187f1a4739bf732cf11f20942d/ISO-IEC-13818-4-2004-Amd-3-2009.pdf#page=6) nach Prüfnummer und Verzeichnis | Identität der Varianten und Vorgaben je Fall bestätigen, dann statische und dynamische Einzelurteile zusammenführen. Empfehlungen aus §6.3.8 separat behandeln. |
@@ -129,6 +129,99 @@ B-Halbbilder, MPEG-1 und abgebrochene Eingaben. Der Prüfpfad ist nur
 unter `cfg(test)` enthalten. Auf Linux x86-64 waren die mit Rust 1.100.1
 und `-O` erzeugten Maschinenbefehle der Bibliothek mit `alloc` gegenüber
 M5k (`fe55755`) identisch.
+
+## Dynamische Prüfung der Bildausgabe
+
+M5m untersucht drei Zeitpunkte getrennt. Wann ist das codierte Bild
+vollständig verfügbar, wann gibt der Decoder es frei und wann übernimmt
+es die synchronisierte GStreamer-Senke? Die [VBV-Rechnung](#videopuffer-und-eingangsrate)
+beschreibt die Eingabeseite. Für die Ausgabe folgen wir
+[H.262 §7.12](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-200002-S%21%21PDF-E&lang=e&type=items#page=117).
+Die [frühere Fassung des dynamischen Verfahrens, §2.4.4.5](https://www.normsplash.com/Samples/AS/113172316/AS-NZS-13818.4-2002-en-2.pdf#page=8)
+gibt Orientierung. Die vollständigen Bedingungen von ISO/IEC 13818-4:2004
+§6.4.5 einschließlich der anwendbaren Änderungen bleiben abzugleichen.
+
+### Kontrollierter Datenzufluss
+
+Der [eigene 25-Hz-Strom](../gstreamer/tests/dynamic/cbr.rs) enthält
+vier Bildeinheiten mit jeweils 200 Byte in der Reihenfolge I0, P2, B1,
+P3. Je Millisekunde auf der Testuhr erhält der Parser fünf Byte. Die
+Zufuhr entspricht 40 kbit/s. Der Test prüft die vom Parser gelieferten
+Bytes und die Entnahmezeiten anhand von `vbv_delay` und der Bitposition
+am Ende jedes Bildstartcodes. Der höchste Füllstand vor einer Entnahme
+beträgt 400 von 2.048 Byte. Nur I0 erhält einen PTS. Eine Sonde misst
+die Freigabe am Decoderausgang auf derselben simulierten Zeitskala.
+
+| Bild in Anzeigereihenfolge | Letztes Byte zugeführt | Entnahme der eigenen Bildeinheit | Freigabe | PTS |
+| --- | ---: | ---: | ---: | ---: |
+| I0 | 40 ms | 80 ms | 120 ms | 120 ms |
+| B1 | 120 ms | 160 ms | 160 ms | 160 ms |
+| P2 | 80 ms | 120 ms | 200 ms | 200 ms |
+| P3 | 160 ms | 200 ms | 200 ms | 240 ms |
+
+Alle vier Bilder liegen spätestens zum vorgesehenen Zeitpunkt vor.
+Die Testuhr bleibt während der Berechnung stehen. Sie misst damit die
+Abhängigkeiten zwischen den Bildern. Die Rechenzeit erfasst sie nicht.
+Der Vergleich mit `avdec_mpeg2video` bestätigt Reihenfolge, ausgewählte
+Helligkeitswerte und PTS bei expliziten Zeitstempeln für alle vier Bilder.
+Der [Decoder](../gstreamer/src/decoder.rs) gibt den letzten Anker jetzt
+bereits beim Sequenzendcode frei. Ein späteres Transportende erzeugt
+keine doppelte Ausgabe.
+
+### Takt, Feldfolge und Wiederholungen
+
+Die [Zeitprüfungen](../gstreamer/tests/dynamic/mod.rs) berechnen die
+Sollzeit aus der absoluten Anzahl der verstrichenen Halbbildperioden.
+Für die Bildrate `n/d` ergibt sich nach `k` Perioden ein Versatz von
+`floor(k × 500 000 000 × d / n)` Nanosekunden. Das Plugin überträgt
+den Divisionsrest in Anzeigereihenfolge. Damit stimmen die 1.025
+Bildgrenzen je Test bei 24.000/1.001 und 30.000/1.001 Hz auch nach
+dem Überlauf von `temporal_reference`. Ein neuer PTS, ein Ratenwechsel
+oder eine abweichend vorgegebene normale Bilddauer beginnen eine neue
+Rechnung. Ohne Eingangszeitstempel dient der Beginn eines vorwärts
+laufenden Zeitsegments als erster PTS.
+
+Bei gemischten Sequenzen prüft ein eigener Test zehn Halbbilder in der
+Folge 3/2/3/2 einschließlich der jeweils ersten sichtbaren Luma-Zeile.
+Ein weiterer Test prüft zwei und drei ganze Anzeigeperioden bei
+progressiver Wiederholung. Dies ist eine zusätzliche Syntaxprobe
+außerhalb MP@ML. Im Low-Delay-Test gibt der Transport die zeitliche
+Lücke vor. Aus einer übersprungenen Bildnummer allein leitet das Plugin
+keine zusätzliche Anzeigedauer ab.
+
+Der [Test mit Systemuhr](../gstreamer/tests/clocked.rs) puffert eine
+eigene Sequenz mit Feldwiederholung vor. `fakesink sync=true` meldet
+die tatsächliche Übergabe bei laufender Pipeline. Die Sollzeiten sind
+120, 180, 220 und 260 ms, die Bilddauern 60, 40, 40 und 40 ms.
+In 20 Läufen lag der Median der 80 Übergaben 0,122 ms hinter dem
+Sollwert, die Spannweite reichte von +0,069 bis +34,716 ms. Der größte
+Verzug betrug in der ersten Zehnerserie 34,716 ms, in der zweiten
+2,248 ms. Alle PTS und Bilddauern stimmten exakt. Die lokale
+Prüfgrenze von −1 bis +35 ms berücksichtigt die Ausführungsplanung des
+Hosts. Sie ist keine Normtoleranz. Gemessen wird die Übergabe kompletter
+I420-Puffer. Der tatsächliche Bildaufbau eines Displays und die einzelnen
+Ausgabezeitpunkte wiederholter Felder bleiben offen.
+
+### Lokaler Vergleich der 43 Elementarströme
+
+Der [Adaptertest](../gstreamer/tests/dynamic/elementary.rs) setzt genau
+einen künstlichen PTS von einer Sekunde auf das erste anzuzeigende Bild
+oder dessen erstes Feld. Bei Sony CT1 und CT2 wird zuerst ein B-Bild
+angezeigt. Der davor gelesene Anker kommt erst später zur Anzeige.
+Der Test ermittelt das Startbild aus den Headern und vergleicht jedes
+sichtbare Y-, Cb- und Cr-Sample mit dem Rust-Kern. Zusätzlich prüft er
+Zeitstempel, Dauer, Bildgröße, Interlace-Modus und Feldflags. Kern und
+Plugin verwenden dieselbe Rekonstruktion. Die Elementarströme liefern
+keine unabhängige Transportzeit oder Messung der Wiedergabegeschwindigkeit.
+
+Alle SHA-256-Werte der Eingaben stimmen mit M5l überein. 42 Standardläufe
+mit 1.472 Bildern und der gesonderte Wiedergabelauf von LEP 11 mit drei
+Bildern erfüllen die lokalen Vergleichskriterien. Darin enthalten sind
+380 einzeln codierte Halbbilder und 75 Ausgabebilder mit Wiederholungsflag.
+Die Signalisierung ergibt 289 ganze Anzeigeperioden in sieben progressiven
+Strömen und 2.447 Halbbildperioden in 36 weiteren Strömen. Der Test fand
+keinen unerwarteten Wechsel der Feldparität. Eine eigene Gegenprobe
+erkennt eine unterbrochene Folge und weist sie als Eingabebefund aus.
 
 ## Abnahme der Eingabeströme
 
@@ -680,6 +773,33 @@ beziehen sich `exact_diff` und `idct_diff` auf die kontrollierten Anker,
 zählt die auffälligen IDCT-Zwischenwerte getrennt vom Bildurteil.
 `failure_at` gibt bei Überschreitung die nullbasierte Bildnummer in
 Codierreihenfolge, Ebene (0/1/2 für Y/Cb/Cr), Spalte und Zeile an.
+
+### Lokale dynamische Prüfung
+
+Die folgenden Tests verwenden eigene Daten. Der libav-Vergleich benötigt
+das GStreamer-libav-Plugin. Die Messung mit Systemuhr benötigt `appsrc`,
+`fakesink` und einen möglichst wenig belasteten Rechner.
+
+```sh
+cargo test --locked -p gst-plugin-mpeg2rs --test decoder dynamic:: -- --include-ignored
+cargo test --locked -p gst-plugin-mpeg2rs --test clocked -- --ignored --nocapture
+```
+
+Für den Einzeltest gibt `ES` den absoluten Pfad zu einem lokalen
+Elementarstrom bis 128 MiB an. Ohne `MPEG2_DYNAMIC_ES` läuft nur ein
+eigener synthetischer Test. Der [Serienlauf](dynamic_check.py) verwendet
+die lokalen Archive wie beim [statischen Vergleich](#lokaler-statischer-vergleich).
+
+```sh
+MPEG2_DYNAMIC_ES="$ES" cargo test --locked --release -p gst-plugin-mpeg2rs --test decoder dynamic::elementary::local_stream -- --exact --ignored --nocapture
+python3 -B benchmarks/dynamic_check.py "$MAIN_PROFILE" > "${TMPDIR:-/tmp}/mpml-dynamic.tsv"
+```
+
+Nur eine vom Parser gemeldete Ablehnung löst den Wiedergabeversuch mit
+`MPEG2_DYNAMIC_PLAYBACK=1` aus. Bei LEP 11 bleibt damit der reguläre
+Serienlauf bei Exitcode 1. Ein fehlgeschlagener Vergleich führt ebenfalls
+zu einem Fehler. `parity_breaks` weist Verletzungen der erwarteten
+Feldfolge im Eingang gesondert aus.
 
 ### Optionaler lokaler Filmtest
 

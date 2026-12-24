@@ -1,30 +1,20 @@
 """Run the test-only arithmetic comparison on local main-profile archives."""
 
 import argparse
-from collections import Counter
-import csv
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
-import zlib
 
-from mpml import EXPECTED, unpack
+from local_check import build_test, run_group
+from mpml import EXPECTED
 
 
 TEST = "video::decoder::static_check::local_stream"
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def build():
-    cmd = ["cargo", "test", "--locked", "--release", "--lib", "--features", "alloc",
-           "--no-run", "--message-format", "json"]
-    output = subprocess.run(cmd, check=True, cwd=ROOT, stdout=subprocess.PIPE, text=True)
-    (binary,) = [row["executable"] for row in map(json.loads, output.stdout.splitlines())
-                 if row.get("executable") and row["target"]["name"] == "mpeg2"]
-    return binary
+    return build_test("mpeg2", "--lib", "--features", "alloc")
 
 
 def measure(binary, path, playback, drift):
@@ -63,33 +53,8 @@ def main():
     parser.add_argument("--drift", action="store_true", help="also measure freely evolving anchors")
     args = parser.parse_args()
     binary = build()
-    counts = Counter()
-    out = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    out.writerow(["case", "es_sha256", "default", "playback", "details"])
-    for archive in sorted(args.root.rglob("*.gz")):
-        name = archive.relative_to(args.root)
-        twilight = name.parts[0] == "twilight_zone"
-        if archive.name == "INDEX.txt.gz" or twilight != (args.group == "twilight_zone"):
-            continue
-        digest, default, playback, details = "", "harness", "not_run", ""
-        try:
-            with tempfile.TemporaryDirectory() as work:
-                path = Path(work).resolve() / "input.m2v"
-                digest = unpack(archive, path)
-                default, details = measure(binary, path, False, args.drift)
-                if default == "incomplete":
-                    playback = "harness"
-                    playback, info = measure(binary, path, True, args.drift)
-                    details += " | " + info
-        except (OSError, EOFError, ValueError, KeyError, zlib.error, subprocess.TimeoutExpired) as exc:
-            details += f" | {exc}"
-        counts[default, playback] += 1
-        out.writerow([name.as_posix(), digest, default, playback, details])
-        sys.stdout.flush()
-    expected = EXPECTED[args.group]
-    print(f"{args.group} ({sum(counts.values())}/{expected}) (default, playback) {dict(counts)}",
-          file=sys.stderr)
-    return int(sum(counts.values()) != expected or counts["passed", "not_run"] != expected)
+    return run_group(args.root, args.group,
+                     lambda path, playback: measure(binary, path, playback, args.drift))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,9 @@ Intra-Aktualisierung. M5h prüft die Prädiktionszähler pro Makroblock.
 M5i prüft die IDCT mit eigenen Testblöcken und einer rechnerischen Fehlergrenze.
 M5j prüft die Belegung des Videopuffers und die Eingangsrate getrennt.
 M5k trennt die Decoderbewertung von den Eingabebefunden. M5l vergleicht
-die Bildrekonstruktion mit kontrollierten Referenzbildern.
+die Bildrekonstruktion mit kontrollierten Referenzbildern. M5m misst,
+wann GStreamer die Bilder freigibt und wann die synchronisierte Senke
+sie übernimmt. Die Feldreihenfolge und Wiederholungen werden mitgeprüft.
 Der Standardmodus decodiert 42 der 43 regulären Prüfströme. Mit dem
 optionalen Wiedergabemodus von M5f läuft auch LEP 11 durch.
 Die [Abnahme des Decoders](benchmarks/CONFORMANCE.md#abnahme-des-decoders)
@@ -209,6 +211,7 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5j · umgesetzt | Videopuffer und Eingangsrate getrennt berechnen | Grenzfälle für die Pufferbelegung, Zeitquantisierung und unterschiedliche Anfangsintervalle prüfen |
 | 5k · umgesetzt | Decoder und Eingaben unabhängig bewerten | Standardmodus, Wiedergabeoption, Bildvergleich, Makroblocklängen und Eingabebefunde getrennt protokollieren |
 | 5l · lokaler Vergleich umgesetzt | Statische Rechengenauigkeit bei identischen Referenzbildern | Zweiter Rechenweg für Prädiktion, inverse Quantisierung und IDCT. Unabhängige vollständige Referenz und Normabgleich bleiben offen. |
+| 5m · lokale Prüfung umgesetzt | Dynamische Ausgabe bei kontrollierter Zufuhr, Bildzeiten und Feldfolge | Testuhr, synchronisierte GStreamer-Senke und Zeitprüfung der 43 lokalen Ströme. Normative Messbedingungen und Toleranzen bleiben offen. |
 
 **M5a · I-Bilder**
 
@@ -383,13 +386,17 @@ noch offenen formalen Abnahme.
   unabhängig von Eingabebefunden in der Auswertung.
 - [x] M5l vergleicht die Rechenwege [pro Bild und Halbbild](benchmarks/CONFORMANCE.md#statische-prüfung-mit-kontrollierten-referenzbildern).
   Eine Gegenprobe mit getrennten Referenzbildern misst die Fehlerfortpflanzung.
+- [x] M5m prüft die [dynamische Ausgabe](benchmarks/CONFORMANCE.md#dynamische-prüfung-der-bildausgabe)
+  an eigenen Strömen mit kontrolliertem Datenzufluss und einer synchronisierten
+  Senke. Der lokale Serienlauf prüft Zeitstempel, Bilddauer, Halbbildfolge
+  und Wiederholungen an allen 1.475 ausgegebenen Bildern.
 - [ ] Zuordnung der Testvarianten und die Verfahren und Toleranzen je Fall
   bestätigen. Den lokalen Vergleich mit einem unabhängigen Referenzdecoder
   wiederholen und die Zwischenwerte von Teracom VLC4 einordnen.
   IDCT-Tests mit ISO/IEC 23002-1, Anhänge A und B, abgleichen.
-- [ ] Dynamische Prüfung mit kontrollierter Zufuhr und tatsächlichen
-  Ausgabeterminen einschließlich Feldreihenfolge und Wiederholungen
-  durchführen. Die GStreamer-Zeitstempel separat gegenprüfen.
+- [ ] Für §6.4.5 die vorgeschriebenen Zufuhrraten, Messpunkte und
+  Toleranzen je Fall bestätigen. Die einzelnen Anzeigezeitpunkte von
+  Feldern und Wiederholungen am geforderten Ausgang nachweisen.
 
 **Bewertung der Eingabeströme nach ISO/IEC 13818-4, §§6.1–6.2**
 

@@ -117,8 +117,14 @@ fn pipeline_preserves_mpeg1_samples_presentation_order_and_chroma_location() {
 }
 
 #[test]
-fn a_new_d_sequence_releases_the_old_anchor_and_has_no_reordering_delay() {
+fn sequence_end_or_new_d_sequence_releases_the_old_anchor_without_delay() {
     init();
+    for ended in [false, true] {
+        check_d_transition(ended);
+    }
+}
+
+fn check_d_transition(ended: bool) {
     let mut h = Harness::new("rsmpeg2videodec");
     h.set_src_caps_str("video/mpeg,mpegversion=1,systemstream=false,parsed=true");
     let dec = h
@@ -127,16 +133,26 @@ fn a_new_d_sequence_releases_the_old_anchor_and_has_no_reordering_delay() {
         .downcast::<gst_video::VideoDecoder>()
         .unwrap();
     let mut anchor = stream(&IPB)[..HEADER + SPACING].to_vec();
-    anchor.extend_from_slice(END);
+    if ended {
+        anchor.extend_from_slice(END);
+    }
     push(&mut h, &anchor, 0);
+    if ended {
+        let out = h.try_pull().unwrap();
+        assert_eq!(out.pts(), Some(ClockTime::ZERO));
+        check_pixels(&out, [129, 130, 125]);
+    }
     assert!(h.try_pull().is_none());
     let sequence = stream(&D_ONLY);
     let (a, b) = sequence.split_at(HEADER + SPACING);
     push(&mut h, a, 40);
-    for time in [0, 40] {
+    let expected: &[u64] = if ended { &[40] } else { &[0, 40] };
+    for &time in expected {
         let buf = h.try_pull().unwrap();
         assert_eq!(buf.pts(), Some(ClockTime::from_mseconds(time)));
+        check_pixels(&buf, [129, 130, 125]);
     }
+    assert!(h.try_pull().is_none());
     assert_eq!(dec.latency(), (ClockTime::ZERO, Some(ClockTime::ZERO)));
     assert!(dec.frames().is_empty());
     push(&mut h, b, 80);

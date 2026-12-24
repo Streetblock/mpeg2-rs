@@ -329,8 +329,9 @@ gst-launch-1.0 -q videotestsrc num-buffers=50 pattern=ball motion=sweep ! \
 The decoder uses [GstVideoDecoder](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
 and accepts `parsed=true`. It associates each output with the original input
 frame and presentation timestamp. It reports one frame of latency, or zero
-for low-delay and D-only sequences. EOS releases the final picture. A flush discards
-pending output. After a discontinuity supply a fresh sequence header.
+for low-delay and D-only sequences. A sequence end code releases the final
+picture immediately. Otherwise EOS drains it. A flush discards pending
+output. After a discontinuity supply a fresh sequence header.
 Gaps and corrupted input invalidate prediction, including any partial
 refresh. A complete P-picture can resume output with its own timestamp.
 
@@ -355,6 +356,12 @@ frame with the first field's PTS. Interlacing, field order and repetition
 are signalled through buffer flags and duration. No deinterlacing is
 performed. When using another decoder, check whether it expects fields
 to be bundled and how it treats their timestamps.
+
+The decoder interpolates missing PTS in display order. It counts repeated
+fields and frames and carries fractional nanoseconds between pictures at
+the same rate. An explicit PTS starts a new timing interval. For untimed
+input, the first displayed picture can start at the beginning of a forward
+time segment. Supply timestamps for real gaps in the presentation timeline.
 
 The parser uses [GstBaseParse](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
 for buffering and draining. It outputs `video/mpeg` with `mpegversion=1`

@@ -247,11 +247,13 @@ fn set_picture_metadata(buffer: &mut gst::BufferRef, unit: AccessUnit) {
         buffer.set_flags(BufferFlags::DELTA_UNIT);
     }
 
-    buffer.set_duration(picture_duration(unit.sequence, pic));
+    buffer.set_duration(picture_duration(unit.sequence, pic).0);
 }
 
-// H.262 §6.3.10, in display periods of half a frame.
-pub(super) fn picture_duration(seq: Sequence, pic: mpeg2::video::Picture) -> ClockTime {
+// H.262 §§6.3.10 and 7.12. Return whole nanoseconds and the remainder
+// in units of 1 / frame_rate_numerator ns. Only the decoder knows the
+// presentation order in which to accumulate the fractional parts.
+pub(super) fn picture_duration(seq: Sequence, pic: mpeg2::video::Picture) -> (ClockTime, u64) {
     let periods = if pic.picture_structure != 3 {
         1
     } else if !pic.repeat_first_field {
@@ -264,5 +266,9 @@ pub(super) fn picture_duration(seq: Sequence, pic: mpeg2::video::Picture) -> Clo
         4
     };
     let (n, d) = seq.frame_rate;
-    ClockTime::from_nseconds(500_000_000 * periods * u64::from(d) / u64::from(n))
+    let scaled = 500_000_000 * periods * u64::from(d);
+    (
+        ClockTime::from_nseconds(scaled / u64::from(n)),
+        scaled % u64::from(n),
+    )
 }

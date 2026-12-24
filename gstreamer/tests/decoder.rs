@@ -4,6 +4,7 @@ use gst_check::Harness;
 use gst_video::{VideoBufferFlags as Flags, prelude::*};
 use std::sync::Once;
 
+mod dynamic;
 #[path = "../../tests/pictures/refresh.rs"]
 mod refresh;
 
@@ -203,10 +204,12 @@ fn zero_padding_after_sequence_end_preserves_the_final_b_picture() {
         last.extend([0, 0, 1, 0xb7]);
         last.resize(last.len() + padding, 0);
         push(&mut h, &last, 40);
-        assert!(h.push_event(event::Eos::new()));
+        // A live input may pause indefinitely after sequence_end_code.
+        // Both pictures must be available before a separate transport EOS.
         for (ms, luma) in [(0, 129), (40, 131), (80, 132)] {
             assert_eq!(pull(&mut h, ms).map_readable().unwrap()[0], luma);
         }
+        assert!(h.push_event(event::Eos::new()));
         assert!(h.try_pull().is_none());
         assert!(instance(&h).frames().is_empty());
     }
@@ -850,7 +853,7 @@ fn missing_timestamps_follow_previous_duration_across_repeat_and_rate_change() {
     for (pts, duration) in [
         (0, 80_000_000),
         (80_000_000, 33_366_666),
-        (113_366_666, 33_366_666),
+        (113_366_666, 33_366_667),
     ] {
         let out = h.try_pull().unwrap();
         assert_eq!(out.pts(), Some(ClockTime::from_nseconds(pts)));

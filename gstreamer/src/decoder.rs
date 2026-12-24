@@ -20,7 +20,17 @@ struct Session {
 struct Output {
     input: VideoCodecState<'static, Readable>,
     negotiated: Option<(Sequence, VideoInfo)>,
-    next_pts: Option<gst::ClockTime>,
+    next_pts: Option<NextPts>,
+}
+
+#[derive(Clone, Copy)]
+enum NextPts {
+    SegmentStart(gst::ClockTime),
+    Interpolated {
+        time: gst::ClockTime,
+        rate: (u32, u32),
+        remainder: u64,
+    },
 }
 
 #[derive(Default, glib::Properties)]
@@ -152,9 +162,14 @@ impl VideoDecoderImpl for VideoDec {
     fn sink_event(&self, event: gst::Event) -> bool {
         match event.view() {
             gst::EventView::StreamStart(_) => self.reset(),
-            gst::EventView::Segment(_) => {
+            gst::EventView::Segment(e) => {
                 if let Some(session) = self.session().as_mut() {
-                    session.output.next_pts = None;
+                    session.output.next_pts = e
+                        .segment()
+                        .downcast_ref::<gst::ClockTime>()
+                        .filter(|s| s.rate() > 0.0)
+                        .and_then(|s| s.start())
+                        .map(NextPts::SegmentStart);
                 }
             }
             gst::EventView::Gap(_) => {
@@ -238,13 +253,19 @@ impl Session {
     ) -> Result<FlowSuccess, FlowError> {
         let id = frame.system_frame_number();
         let first;
-        let decoded = {
+        let (decoded, sequence_end) = {
             let Some(input) = frame.input_buffer() else {
                 obj.release_frame(frame);
                 return Err(FlowError::Error);
             };
             if input.flags().contains(BufferFlags::DISCONT) {
+                // The first buffer of a new segment commonly has DISCONT.
+                let start = self
+                    .output
+                    .next_pts
+                    .filter(|p| matches!(p, NextPts::SegmentStart(_)));
                 self.reset(obj);
+                self.output.next_pts = start;
             }
             // Deliver the last known-good picture before a gap, then
             // invalidate prediction until an independent reference arrives.
@@ -268,8 +289,10 @@ impl Session {
             // The upstream parser may packetize one field per buffer or
             // bundle both fields under a single system frame number.
             first = self.decoder.pending_field().copied();
-            self.decoder
-                .push(without_sequence_padding(map.as_slice()), id)
+            let coded = without_sequence_padding(map.as_slice());
+            let result = self.decoder.push(coded, id);
+            let end = result.is_ok() && coded.ends_with(&[0, 0, 1, 0xb7]);
+            (result, end)
         };
         let flow = match decoded {
             Ok(None) => {
@@ -334,10 +357,13 @@ impl Session {
                 }
             }
         }
+        // A sequence end releases the last anchor even if the transport
+        // stays open. No later B-picture can precede this anchor.
         // A low-delay or MPEG-1 D-only sequence can begin without a caps
         // change. Its first picture may have released the last old anchor.
         if flow.is_ok()
-            && (self.decoder.pending_sequence().is_some_and(|s| s.low_delay)
+            && (sequence_end
+                || self.decoder.pending_sequence().is_some_and(|s| s.low_delay)
                 || self
                     .decoder
                     .pending_picture()
@@ -377,26 +403,57 @@ impl Output {
             obj.release_frame(frame);
             return Err(error);
         }
-        // Some parsers supply only the nominal frame period even when the
-        // bitstream signals a repeat. Keep explicit timing for ordinary frames.
-        if picture.picture.repeat_first_field || frame.duration().is_none() {
-            frame.set_duration(crate::video::picture_duration(
-                picture.sequence,
-                picture.picture,
-            ));
-        }
-        // The base class interpolates with the current duration. Advance
-        // in presentation order by the preceding duration instead, so a
-        // repeated field or rate change never shifts a missing timestamp.
+        self.timestamp(&mut frame, &picture);
+        obj.finish_frame(frame)
+    }
+
+    fn timestamp(&mut self, frame: &mut VideoCodecFrame, picture: &Frame<'_>) {
+        let rate = picture.sequence.frame_rate;
+        let mut carry = 0;
+        // For untimed ES input the base class would start at the segment
+        // but advance by its fixed frame period, ignoring repetitions.
+        // Use this fallback only once, never to restart after a gap.
         if frame.pts().is_none() {
-            frame.set_pts(self.next_pts);
+            match self.next_pts {
+                Some(NextPts::SegmentStart(start)) if frame.dts().is_none() => frame.set_pts(start),
+                Some(NextPts::Interpolated {
+                    time,
+                    rate: previous,
+                    remainder,
+                }) => {
+                    frame.set_pts(time);
+                    if previous == rate {
+                        carry = remainder;
+                    }
+                }
+                _ => {}
+            }
         }
+        // At fractional rates a sequence of individually truncated parser
+        // durations drifts. Carry the remainder in display order, resetting
+        // at explicit timestamps, rate changes and non-nominal durations.
+        let (nominal, fraction) = crate::video::picture_duration(picture.sequence, picture.picture);
+        let (duration, remainder) = match frame.duration() {
+            Some(d) if !picture.picture.repeat_first_field && d != nominal => (d, 0),
+            _ => {
+                let total = carry + fraction;
+                let n = u64::from(rate.0);
+                (
+                    nominal + gst::ClockTime::from_nseconds(total / n),
+                    total % n,
+                )
+            }
+        };
+        frame.set_duration(duration);
         self.next_pts = frame
             .pts()
             .or(frame.dts())
-            .zip(frame.duration())
-            .and_then(|(pts, duration)| pts.checked_add(duration));
-        obj.finish_frame(frame)
+            .and_then(|pts| pts.checked_add(duration))
+            .map(|time| NextPts::Interpolated {
+                time,
+                rate,
+                remainder,
+            });
     }
 
     fn write(

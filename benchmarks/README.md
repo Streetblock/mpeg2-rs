@@ -585,6 +585,30 @@ gleich. Auf Linux x86-64 wuchs `Decoder` von 472 auf 488 Byte und
 keinen zusätzlichen Heap. Der paarweise Median der Änderung des maximalen
 residenten Speichers lag pro Variante zwischen −0,07 % und +0,24 %.
 
+### Bildzeiten und Freigabe am Sequenzende
+
+Für [M5m](CONFORMANCE.md#dynamische-prüfung-der-bildausgabe) haben wir
+das Release-Plugin von M5l (`e57fe2b`) und das geänderte Plugin auf
+CPU 6 mit denselben drei selbst erzeugten Elementarströmen verglichen.
+`filesrc` liefert die Daten über `rsmpeg2videoparse` und
+`rsmpeg2videodec` an `fakesink sync=false`. Prozessstart und Dateizugriff
+zählen zur Laufzeit. Getrennte Läufe mit `checksumsink` bestätigten
+identische Bildprüfsummen für alle 660 Ausgaben.
+
+Die Reihenfolge wechselte innerhalb von zwei Serien zu je 24 Messpaaren
+pro Eingabe. Angegeben ist der Median der 48 paarweisen Änderungen.
+Die Klammern zeigen die mediane absolute Abweichung in Prozentpunkten.
+
+| Eingabe | Durchsatz | Maximaler residenter Speicher |
+| --- | ---: | ---: |
+| MPEG-2 progressiv, 300 Bilder | +3,78 % (14,01) | +0,24 % (0,38) |
+| MPEG-2 mit Zeilensprung, 300 Bilder | +2,27 % (9,87) | −0,03 % (0,73) |
+| MPEG-1 progressiv, 60 Bilder | +7,18 % (14,69) | 0,00 % (0,56) |
+
+Die Systemlast schwankte stark. Bei allen sechs Vergleichen war die
+Streuung größer als die gemessene Veränderung. Kleine Einbußen oder
+Gewinne lassen sich aus diesen Messungen nicht zuverlässig ableiten.
+
 ### Frühere Vergleichsmessung mit Teststrom A (nur I-Bilder)
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen
