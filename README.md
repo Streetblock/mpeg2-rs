@@ -261,6 +261,24 @@ During recovery two existing picture buffers each carry up to 64,800
 extra bytes at 720 × 576. The buffers rotate and retain their capacity
 for reuse. The maps are absent from returned planes.
 
+### MPEG-2 prediction count diagnostics
+
+Use `Decoder::new().check_prediction_counts()` or
+`DisplayDecoder::new().check_prediction_counts()` to audit a stream against
+[H.262 §7.6](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=92).
+Read `prediction_counts()` after each input, even when output is delayed.
+The report covers the supplied picture or field pair. Violations do not
+interrupt playback. The [local checker](benchmarks/examples/mpml.rs)
+enables these diagnostics and reports the first offending macroblock.
+
+The counter follows the same macroblock position across reference pictures,
+independently of motion. Intra resets it, a skip preserves it and an explicit
+inter prediction adds one. Every MPEG-2 P-picture count must stay below 132.
+After loss or a late start, the report gives a lower bound and identifies
+positions where the verdict is still indeterminate. Counts saturate at 132.
+The optional grid uses up to 4,860 bytes at 720 × 576. Normal playback
+does not allocate it.
+
 ## GStreamer plugin
 
 The separate `gst-plugin-mpeg2rs` package builds the `mpeg2rs` plugin. Its

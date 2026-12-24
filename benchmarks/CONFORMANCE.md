@@ -1,6 +1,6 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5g. Die Abnahme ist offen.**
+**Stand 24. Dezember 2026, M5h. Die Abnahme ist offen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
 (`a5c1356`) scheiterten beide [eigenen MPEG-1-Proben](../tests/pictures/mpeg1.rs)
@@ -187,6 +187,42 @@ Berechnung pro Sample prüft auch Farbdifferenzwerte. Die
 [Mutationstests](../tests/refresh.rs) verglichen bei 250.000 veränderten
 Folgen jedes ausgegebene Bild mit einer Decodierung ohne Referenzverlust.
 
+## Prädiktionszähler pro Makroblock
+
+[H.262 §7.6](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=92)
+begrenzt den Prädiktionszähler jedes Makroblocks im P-Bild auf höchstens
+131. Die [optionale Prüfung](../src/video/decoder/counts.rs) setzt ihn bei
+Intra auf null. Ein übersprungener Makroblock übernimmt den bisherigen
+Wert, jede andere Inter-Codierung erhöht ihn um eins. Das gilt auch bei
+Nullbewegung. B-Bilder und MPEG-1 gehen nicht in die Zählung ein.
+
+Die Position bezieht sich auf das zuletzt rekonstruierte Referenzbild
+in Decodierreihenfolge. Beim Wechsel zum Halbbild verwenden wir das Maximum
+der beiden zugehörigen Vollbildzeilen im Makroblockraster. Beim Wechsel
+zum Vollbild zählt das Maximum beider Halbbilder an dieser Position.
+Zwischen Halbbildern zählt das zuletzt decodierte Feld unabhängig von
+der tatsächlichen Referenzwahl. Das Raster schließt die Randauffüllung ein.
+
+Bei unbekannter Vorgeschichte führt der Prüfer eine Untergrenze. Ab 132
+ist der Verstoß sicher und der Zähler bleibt bis zum Intra-Reset bei 132.
+Darunter wird ein unklarer Befund separat ausgewiesen. Ob alle Pixel
+rekonstruierbar sind, ermittelt weiterhin die Intra-Aktualisierung aus M5g.
+
+Im lokalen Lauf über die **43 regulären Ströme** enthielten 36 Ströme
+MPEG-2-P-Bilder. Bei 771.163 geprüften Makroblöcken lag das Maximum bei
+131. Es gab weder Verstöße noch unbestimmte Fälle. Alle 1.475 sichtbaren
+I420-Bilder in Anzeigereihenfolge waren bytegleich zu M5g (`2001aea`).
+Die Wiedergabeoption für reservierte Seitenverhältnisse war in beiden
+Läufen aktiv. Nur LEP 11 meldete eine Profilverletzung. Die fünf
+zusätzlichen Grenzfälle und der MSSG-Vergleich wurden nicht wiederholt.
+
+Die [eigenen P-Bilder](../tests/prediction.rs) prüfen die Grenze 131/132,
+Skip, Restwerte und Sättigung. Die [Halbbildtests](../tests/interlaced.rs)
+prüfen beide Feldfolgen und den Wechsel der Bildstruktur. Im
+[Prüfprogramm](examples/mpml.rs) überschreitet gezielt nur der rechte
+Makroblock eines 32 × 16-Bildes die Grenze. Der Vergleich verarbeitet
+alle 134 Bilder und erkennt auch die absichtlich abweichende Referenzausgabe.
+
 ## Eigene Prüfungen
 
 - Bei zwei neu erzeugten MPEG-1-Strömen stimmen 120 Bildeinheiten
@@ -280,11 +316,14 @@ in dieser Reihenfolge zusammengefügt. Historische Programme isoliert ausführen
 Die TSV-Ausgabe enthält pro Fall den SHA-256-Wert des Elementarstroms, Status
 und Messwerte. Fehlende Fälle, Fehler und Grenzüberschreitungen ergeben
 Exitcode 1 für den Serienlauf. Das Rust-Programm verwendet die
-Wiedergabeoption und prüft das Profil getrennt. Es meldet Exitcode 2,
-wenn nur die Profil- oder Levelgrenzen verletzt sind. Der Serienlauf
-führt dann den Pixelvergleich aus und kennzeichnet den Fall bei
-erfolgreichem Vergleich als `profile`. Ein Decodier- oder Pixelfehler
-hat Vorrang. Die erwarteten Anzahlen ersetzen keinen Prüfsummenabgleich.
+Wiedergabeoption und prüft das Profil getrennt. Bei Eingabewarnungen
+meldet es nach vollständiger Decodierung Exitcode 2. Der Serienlauf
+führt dann den Pixelvergleich aus. Bei erfolgreichem Vergleich steht
+`prediction` für eine Überschreitung, `prediction_indeterminate` für
+unvollständige Zählhistorie und `profile` für eine Headerverletzung.
+Bei mehreren Befunden gilt diese Reihenfolge. Die Einzelzähler bleiben
+sichtbar. Decodier- und Pixelfehler haben Vorrang. Die erwarteten
+Anzahlen ersetzen keinen Prüfsummenabgleich.
 Einzelne Dateien prüft das [Rust-Programm](examples/mpml.rs) auch direkt.
 
 ```sh

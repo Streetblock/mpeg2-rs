@@ -1,5 +1,5 @@
 //! Presentation order for H.262 frames and paired fields (§6.1.1, Annex C).
-use super::{DecodeError, Decoder, Frame, PictureInfo};
+use super::{DecodeError, Decoder, Frame, PictureInfo, PredictionCounts};
 
 /// Decode in coded order and borrow frames in display order.
 ///
@@ -65,6 +65,25 @@ impl<T> DisplayDecoder<T> {
     pub fn allow_reserved_aspect_ratio(mut self) -> Self {
         self.decoder = self.decoder.allow_reserved_aspect_ratio();
         self
+    }
+
+    /// Enable [`Decoder::check_prediction_counts`] before feeding pictures.
+    ///
+    /// ```
+    /// use mpeg2::video::DisplayDecoder;
+    /// let decoder = DisplayDecoder::<()>::new().check_prediction_counts();
+    /// assert_eq!(decoder.prediction_counts().unwrap().macroblocks, 0);
+    /// ```
+    #[must_use]
+    pub fn check_prediction_counts(mut self) -> Self {
+        self.decoder = self.decoder.check_prediction_counts();
+        self
+    }
+
+    /// Report for the last **input**, even when [`Self::push`] returns an
+    /// older frame or no frame. Draining output leaves this report intact.
+    pub fn prediction_counts(&self) -> Option<PredictionCounts> {
+        self.decoder.prediction_counts()
     }
 
     /// Discard headers, references and delayed output, retaining capacity.

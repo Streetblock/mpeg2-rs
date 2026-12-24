@@ -5,7 +5,8 @@ Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
 codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I-, P- und
 B-Bilder als Vollbilder oder Halbbildpaare und unterstützt MPEG-1 einschließlich
 reiner D-Bild-Sequenzen. M5g ermöglicht den Wiedereinstieg über schrittweise
-Intra-Aktualisierung. Mit dem optionalen Wiedergabemodus von M5f laufen
+Intra-Aktualisierung. M5h prüft die Prädiktionszähler pro Makroblock.
+Mit dem optionalen Wiedergabemodus von M5f laufen
 alle 43 regulären Prüfströme durch. Die [Abnahme für M5](benchmarks/CONFORMANCE.md)
 bleibt offen.
 Der Bitwriter für M6 erzeugt bereits die Header
@@ -330,13 +331,22 @@ Ausgabe mit einer ununterbrochenen Wiedergabe. Die [GStreamer-Tests](gstreamer/t
 prüfen den Wiedereinstieg mit und ohne Ausgabeverzögerung sowie einen
 weiteren Verlust während der Aktualisierung.
 
+**M5h · Prädiktionszähler pro Makroblock**
+
+Der [MP@ML-Prüfer](benchmarks/examples/mpml.rs) aktiviert die optionale
+[Zählung nach H.262 §7.6](src/video/decoder/counts.rs). Sie folgt der
+Position im Bild, unabhängig von Bewegungsvektoren und fehlenden Samples.
+Im [lokalen Vergleich](benchmarks/CONFORMANCE.md#prädiktionszähler-pro-makroblock)
+lag der höchste Wert bei 131. Eigene Grenzfälle prüfen, dass ab 132 ein
+Verstoß gemeldet wird und der Bildvergleich weiterläuft.
+
 **Abnahme für M5**
 
-1. Die anwendbaren Verfahren und Toleranzen je Testvektor sowie die IDCT-
-   und Puffernachweise abgleichen. Bildzahl, Reihenfolge, Y, Cb und Cr
-   je Bild und die Zeitstempel der GStreamer-Ausgabe getrennt prüfen.
-2. Die positionsbezogenen Grenzen für `prediction_count` nach H.262 §7.6
-   getrennt von der tatsächlichen Verfügbarkeit der Referenzsamples prüfen.
+1. Die Nachweise für die inverse diskrete Kosinustransformation (IDCT)
+   und den Videopuffer (VBV) vervollständigen.
+2. Die anwendbaren Verfahren und Toleranzen je Testvektor abgleichen.
+   Bildzahl, Reihenfolge, Y, Cb und Cr je Bild und die Zeitstempel der
+   GStreamer-Ausgabe getrennt prüfen.
 
 ### M6 · Encoder
 

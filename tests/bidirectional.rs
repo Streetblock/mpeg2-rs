@@ -32,6 +32,20 @@ fn plus() -> Vec<u8> {
 }
 
 #[test]
+fn prediction_counts_follow_coded_references_and_ignore_b_pictures() {
+    let mut d = DisplayDecoder::new().check_prediction_counts();
+    assert!(d.push(&sample(), 0).unwrap().is_none());
+    assert_eq!(d.push(&plus(), 3).unwrap().unwrap().0, 0);
+    assert_eq!(d.prediction_counts().unwrap().maximum, 1);
+    assert_eq!(d.push(&b(BOTH), 1).unwrap().unwrap().0, 1);
+    assert_eq!(d.prediction_counts(), Some(Default::default()));
+    assert_eq!(d.push(&plus(), 6).unwrap().unwrap().0, 3);
+    assert_eq!(d.prediction_counts().unwrap().maximum, 2);
+    assert_eq!(d.drain().unwrap().0, 6);
+    assert_eq!(d.prediction_counts().unwrap().maximum, 2);
+}
+
+#[test]
 fn reserved_aspect_codes_change_only_metadata_in_playback() {
     let mut key = sample();
     let mut coded = Decoder::new().allow_reserved_aspect_ratio();

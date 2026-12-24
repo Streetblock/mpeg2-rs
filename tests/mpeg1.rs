@@ -47,7 +47,7 @@ fn own_ipb_and_d_streams_match_all_samples_and_display_tags() {
         let bytes = stream(probe);
         let mut input = bytes.as_slice();
         let mut parser = Parser::new();
-        let mut decoder = DisplayDecoder::new();
+        let mut decoder = DisplayDecoder::new().check_prediction_counts();
         let mut expected = probe.expected.iter();
         let mut check = |tag: usize, f: mpeg2::video::Frame<'_>| {
             let &(coded, kind, levels) = expected.next().unwrap();
@@ -70,6 +70,7 @@ fn own_ipb_and_d_streams_match_all_samples_and_display_tags() {
             if let Some((tag, frame)) = decoder.push(au, coded).unwrap() {
                 check(tag, frame);
             }
+            assert_eq!(decoder.prediction_counts(), Some(Default::default()));
             if unit.picture.coding_type == 4 {
                 assert!(decoder.pending().is_none());
             }

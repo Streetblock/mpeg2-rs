@@ -3,6 +3,8 @@ use super::{AccessUnit, Parser, Picture, Sequence, Step, slice, start_code, synt
 use alloc::vec::Vec;
 use core::fmt;
 
+mod counts;
+pub use counts::{PredictionCounts, PredictionPosition};
 mod display;
 pub use display::DisplayDecoder;
 mod motion;
@@ -209,6 +211,7 @@ pub struct Decoder {
     partial: bool,
     have_previous: bool,
     first_field: Option<FirstField>,
+    counts: Option<counts::Tracker>,
 }
 
 // An incomplete anchor occupies the older buffer. Carry the original
@@ -223,6 +226,36 @@ impl Decoder {
     /// Creates an empty decoder. Picture storage is allocated on demand.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enable H.262 §7.6 prediction count diagnostics from this point on.
+    /// Configure before feeding pictures to include their history. A violation
+    /// never suppresses a decoded frame. Storage is allocated on the first
+    /// MPEG-2 P-picture and retained across resets.
+    ///
+    /// ```
+    /// use mpeg2::video::Decoder;
+    /// # fn check(units: &[&[u8]]) -> Result<(), mpeg2::video::DecodeError> {
+    /// let mut decoder = Decoder::new().check_prediction_counts();
+    /// for unit in units {
+    ///     decoder.push(unit)?;
+    ///     let counts = decoder.prediction_counts().unwrap();
+    ///     assert_eq!((counts.violations, counts.indeterminate), (0, 0));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn check_prediction_counts(mut self) -> Self {
+        self.counts.get_or_insert_with(counts::Tracker::default);
+        self
+    }
+
+    /// Report for the last call to [`Self::push`] or [`Self::decode`], or
+    /// `None` if disabled. Includes complete P-picture syntax even while
+    /// awaiting a partner field or recovering from a missing reference.
+    pub fn prediction_counts(&self) -> Option<PredictionCounts> {
+        self.counts.as_ref().map(|counts| counts.report)
     }
 
     /// Keep reserved MPEG-2 aspect codes as unknown, as in
@@ -245,6 +278,17 @@ impl Decoder {
     /// retaining valid headers. Call once per loss, not on each picture that
     /// returns [`DecodeError::MissingReference`].
     pub fn discard_reference(&mut self) {
+        self.clear_report();
+        self.invalidate_buffers();
+    }
+
+    fn clear_report(&mut self) {
+        if let Some(counts) = &mut self.counts {
+            counts.report = PredictionCounts::default();
+        }
+    }
+
+    fn invalidate_buffers(&mut self) {
         self.reference = None;
         self.partial = false;
         self.have_previous = false;
@@ -279,6 +323,7 @@ impl Decoder {
         data: &[u8],
         intra_only: bool,
     ) -> Result<Option<PictureInfo>, DecodeError> {
+        self.clear_report();
         let Step::Picture(unit) = self.parser.parse(data, true) else {
             self.reset();
             return Err(DecodeError::InvalidPicture);
@@ -299,7 +344,11 @@ impl Decoder {
             && second.picture.picture_structure != 3
         {
             self.reconstruct_unit(unit, coded, intra_only)?;
-            return self.reconstruct_unit(second, tail, intra_only);
+            let result = self.reconstruct_unit(second, tail, intra_only);
+            if matches!(result, Err(e) if e != DecodeError::MissingReference) {
+                self.clear_report();
+            }
+            return result;
         }
         self.reset();
         Err(DecodeError::InvalidPicture)
@@ -366,7 +415,7 @@ impl Decoder {
         // Only completed anchors can become references. A bad B-picture
         // does not invalidate either reference, except at a sequence end.
         if !is_b || ended {
-            self.discard_reference();
+            self.invalidate_buffers();
         }
         // Some MPEG-1 streams repeat the sequence and group headers
         // before a P-picture. Tolerate continuous playback only with
@@ -466,9 +515,16 @@ impl Decoder {
         let (pixels, damage) = target.split_at_mut(bytes);
         let (y, chroma) = pixels.split_at_mut(luma);
         let (cb, cr) = chroma.split_at_mut(luma / 4);
+        let count_slots = match &mut self.counts {
+            Some(counts) if unit.mpeg1.is_none() && pic.coding_type == 2 => {
+                Some(counts.prepare(columns * rows, have_latest || resume || first.is_some())?)
+            }
+            _ => None,
+        };
         let mut surface = Surface {
             planes: [y, cb, cr],
             references,
+            count_slots,
             refresh: source_map.map(|source| {
                 if first.is_none() {
                     // Intra blocks have no dependencies. Inter prediction
@@ -497,6 +553,15 @@ impl Decoder {
         }
         if surface.next != columns * if field { rows / 2 } else { rows } {
             return Err(DecodeError::Coverage);
+        }
+        if let Some(counts) = &mut self.counts
+            && unit.mpeg1.is_none()
+        {
+            match pic.coding_type {
+                1 => counts.intra(),
+                2 => counts.finish(pic, columns, first.is_some()),
+                _ => {}
+            }
         }
         if field && first.is_none() {
             self.first_field = Some(FirstField {
@@ -651,6 +716,7 @@ impl Matrices {
 struct Surface<'a> {
     planes: [&'a mut [u8]; 3],
     references: [Option<[&'a [u8]; 3]>; 2],
+    count_slots: Option<&'a mut [counts::Slot]>,
     refresh: Option<refresh::Maps<'a>>,
     use_first: bool,
     matrices: &'a Matrices,
@@ -839,6 +905,9 @@ impl Surface<'_> {
                 if MPEG1 && pic.coding_type == 4 && bits.read(1)? != 1 {
                     return Err(DecodeError::InvalidVlc);
                 }
+            }
+            if !MPEG1 && let Some(slots) = &mut self.count_slots {
+                slots[self.next].coded(modes.intra);
             }
             self.next += 1;
             column += 1;

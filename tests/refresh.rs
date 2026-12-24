@@ -34,6 +34,60 @@ fn missing(decoder: &mut Decoder, unit: &[u8]) {
 }
 
 #[test]
+fn prediction_history_is_bounded_even_when_reference_samples_are_unavailable() {
+    let mut d = Decoder::new();
+    d.decode(&key()).unwrap();
+    d.decode(&copy(1)).unwrap();
+    assert_eq!(d.prediction_counts(), None);
+    // Enabling the check late cannot reconstruct earlier macroblock modes.
+    let mut d = d.check_prediction_counts();
+    d.decode(&copy(2)).unwrap();
+    assert_eq!(d.prediction_counts().unwrap().indeterminate, 2);
+    d.discard_reference();
+    assert_eq!(d.prediction_counts(), Some(Default::default()));
+    for tr in 1..=132 {
+        missing(&mut d, &copy(tr));
+        let counts = d.prediction_counts().unwrap();
+        assert_eq!(counts.maximum, tr as u8);
+        assert_eq!(
+            (counts.violations, counts.indeterminate),
+            if tr < 132 { (0, 2) } else { (2, 0) }
+        );
+    }
+    missing(&mut d, &left(133));
+    assert_eq!(d.prediction_counts().unwrap().violations, 1);
+    d.decode(&right(134)).unwrap();
+    let counts = d.prediction_counts().unwrap();
+    assert_eq!(
+        (counts.maximum, counts.indeterminate, counts.violations),
+        (1, 0, 0)
+    );
+    d.reset();
+    assert_eq!(d.prediction_counts(), Some(Default::default()));
+    missing(&mut d, &[sequence(), left(0)].concat());
+    assert_eq!(d.prediction_counts().unwrap().indeterminate, 1);
+}
+
+#[test]
+fn rejected_anchors_and_sequence_end_cannot_supply_stale_prediction_counts() {
+    let mut d = Decoder::new().check_prediction_counts();
+    for end in [true, false] {
+        d.decode(&key()).unwrap();
+        d.decode(&copy(1)).unwrap();
+        if end {
+            d.decode(&[copy(2), END.to_vec()].concat()).unwrap();
+            assert_eq!(d.prediction_counts().unwrap().maximum, 2);
+        } else {
+            assert_eq!(d.decode(&copy_one()).unwrap_err(), DecodeError::Coverage);
+            assert_eq!(d.prediction_counts(), Some(Default::default()));
+        }
+        missing(&mut d, &[sequence(), copy(3)].concat());
+        let counts = d.prediction_counts().unwrap();
+        assert_eq!((counts.maximum, counts.indeterminate), (1, 2));
+    }
+}
+
+#[test]
 fn refresh_requires_both_halves_even_across_repeated_sequence_headers() {
     for [first, repeat, last] in [[left(0), left(2), right(3)], [right(0), right(2), left(3)]] {
         let mut d = Decoder::new();
@@ -156,7 +210,7 @@ fn mutated_refresh_sequences_never_publish_pixels_from_a_lost_anchor() {
         random as usize
     };
     let mut continuous = Decoder::new();
-    let mut recovering = Decoder::new();
+    let mut recovering = Decoder::new().check_prediction_counts();
     let start = key();
     let choices = [left(1), right(1), copy(1)];
     for case in 0..cases {
@@ -187,9 +241,14 @@ fn mutated_refresh_sequences_never_publish_pixels_from_a_lost_anchor() {
                 Err(DecodeError::MissingReference) => assert!(expected.is_ok()),
                 Err(error) => {
                     assert_eq!(expected.unwrap_err(), error);
+                    assert_eq!(recovering.prediction_counts(), Some(Default::default()));
                     break;
                 }
             }
+            let report = recovering.prediction_counts().unwrap();
+            assert_eq!(report.macroblocks, 2);
+            assert!(report.maximum <= tr && report.indeterminate <= 2);
+            assert_eq!(report.violations, 0);
         }
     }
 }

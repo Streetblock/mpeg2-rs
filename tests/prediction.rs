@@ -1,7 +1,7 @@
 //! Hand-built P pictures. No external decoder or media files required.
 #![cfg(feature = "alloc")]
 
-use mpeg2::video::{DecodeError, Decoder, IntraDecoder};
+use mpeg2::video::{DecodeError, Decoder, IntraDecoder, PredictionPosition};
 mod pictures;
 use pictures::{DC, FLAT, pack, picture, sample, sequence};
 
@@ -21,6 +21,84 @@ fn three() -> Vec<u8> {
     let mut input = sequence(48, 16);
     input.extend(picture(1, &["00010 0 1 1", DC, "1 1", DC, "1 1", DC]));
     input
+}
+
+#[test]
+fn prediction_limit_distinguishes_skip_zero_motion_and_intra_at_the_same_position() {
+    let mut dec = Decoder::new().check_prediction_counts();
+    dec.decode(&three()).unwrap();
+    // Keep only the centre macroblock predicted. Repeated headers preserve
+    // the reference, and implicit zero motion with a residual also counts.
+    let intra = "1 00011";
+    let copy = predicted(&[intra, FLAT, COPY, intra, FLAT]);
+    let skip = predicted(&[intra, FLAT, "011 00011", FLAT]);
+    let residual = predicted(&[intra, FLAT, PLUS, intra, FLAT]);
+    for i in 1..=131 {
+        dec.decode(&copy).unwrap();
+        let report = dec.prediction_counts().unwrap();
+        assert_eq!((report.macroblocks, report.maximum), (3, i));
+        assert_eq!((report.violations, report.indeterminate), (0, 0));
+    }
+    dec.decode(&[sequence(48, 16), skip.clone()].concat())
+        .unwrap();
+    assert_eq!(dec.prediction_counts().unwrap().maximum, 131);
+    dec.decode(&residual).unwrap();
+    for n in 0..=300 {
+        let report = dec.prediction_counts().unwrap();
+        assert_eq!((report.maximum, report.violations), (132, 1));
+        assert_eq!(
+            report.first_violation,
+            Some(PredictionPosition {
+                column: 1,
+                row: 0,
+                picture_structure: 3,
+            })
+        );
+        dec.decode(if n == 0 { &skip } else { &copy }).unwrap();
+    }
+    dec.decode(&predicted(&[COPY, intra, DC, COPY])).unwrap();
+    let report = dec.prediction_counts().unwrap();
+    assert_eq!(
+        (report.maximum, report.violations, report.first_violation),
+        (1, 0, None)
+    );
+}
+
+#[test]
+fn prediction_counts_do_not_follow_motion_or_infer_known_history_from_known_pixels() {
+    let intra = "1 00011";
+    // Start with just the middle position missing. A half-sample shift
+    // leaves unknown pixels on the left, while the count at that position
+    // is already known.
+    let mut d = Decoder::new().check_prediction_counts();
+    let start = [sequence(48, 16), predicted(&[intra, DC, COPY, intra, DC])].concat();
+    assert_eq!(d.decode(&start).unwrap_err(), DecodeError::MissingReference);
+    assert_eq!(d.prediction_counts().unwrap().indeterminate, 1);
+    let shifted = predicted(&["1 001 010 1", intra, DC, intra, DC]);
+    assert_eq!(
+        d.decode(&shifted).unwrap_err(),
+        DecodeError::MissingReference
+    );
+    let report = d.prediction_counts().unwrap();
+    assert_eq!((report.maximum, report.indeterminate), (1, 0));
+    // The following fully predicted picture has no intra resets.
+    assert_eq!(
+        d.decode(&predicted(&[COPY, COPY, COPY])).unwrap_err(),
+        DecodeError::MissingReference
+    );
+    assert_eq!(d.prediction_counts().unwrap().maximum, 2);
+
+    // Conversely, replace the missing middle section by predicting from
+    // the intact right side. Table B.10, f_code=6 and residual=31 give
+    // +32 half-samples. All pixels are available but the count at the
+    // middle position still depends on pictures before random access.
+    d.reset();
+    assert_eq!(d.decode(&start).unwrap_err(), DecodeError::MissingReference);
+    let mut from_right = predicted(&[intra, DC, "1 001 010 11111 1", intra, DC]);
+    from_right[P.len() + 4] = 0x86;
+    d.decode(&from_right).unwrap();
+    let report = d.prediction_counts().unwrap();
+    assert_eq!((report.maximum, report.indeterminate), (2, 1));
 }
 
 #[test]
@@ -324,7 +402,7 @@ fn mutated_pictures_are_bounded_and_recover_with_a_fresh_sequence() {
         seed ^= seed << 17;
         seed as usize
     };
-    let mut dec = Decoder::new();
+    let mut dec = Decoder::new().check_prediction_counts();
     let key = three();
     let good = predicted(&["1 001 00010 1", PLUS, "1 00011", DC]);
     let skipped = predicted(&[PLUS, "011 001 00011 1"]);
@@ -357,5 +435,6 @@ fn mutated_pictures_are_bounded_and_recover_with_a_fresh_sequence() {
         }
         dec.decode(&key).unwrap();
         assert_eq!(dec.decode(&good).unwrap().y.data()[16], 133);
+        assert_eq!(dec.prediction_counts().unwrap().maximum, 1);
     }
 }

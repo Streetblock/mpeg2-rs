@@ -2,7 +2,9 @@
 //! encoder writer and from the external libav comparisons.
 #![cfg(feature = "alloc")]
 
-use mpeg2::video::{DecodeError, Decoder, DisplayDecoder, Frame, IntraDecoder};
+use mpeg2::video::{
+    DecodeError, Decoder, DisplayDecoder, Frame, IntraDecoder, PredictionCounts, PredictionPosition,
+};
 mod pictures;
 use pictures::{DC, FLAT, INTRA, pack, sample, sequence};
 
@@ -10,6 +12,7 @@ const END: &[u8] = &[0, 0, 1, 0xb7];
 const TOP: &str = "1 001 01 0 1 1";
 const BOTTOM: &str = "1 001 01 1 1 1";
 const SPLIT: &str = "1 001 10 0 1 1 1 1 1";
+const FRAME_COPY: &str = "1 001 10 1 1";
 
 fn seq(width: u16) -> Vec<u8> {
     let mut seq = sequence(width, 32);
@@ -19,6 +22,11 @@ fn seq(width: u16) -> Vec<u8> {
 
 // One slice in a field. Changing the structure to 3 requires a second row.
 fn unit(kind: u8, structure: u8, blocks: &[&str]) -> Vec<u8> {
+    let rows = [blocks; 2];
+    unit_rows(kind, structure, &rows[..if structure == 3 { 2 } else { 1 }])
+}
+
+fn unit_rows(kind: u8, structure: u8, rows: &[&[&str]]) -> Vec<u8> {
     let (header, codes): (&[u8], _) = match kind {
         1 => (INTRA, [0x8f, 0xff, 0xf0]),
         2 => (&[0, 0, 1, 0, 0, 0x17, 0xff, 0xfb, 0x80], [0x81, 0x1f, 0xf0]),
@@ -37,10 +45,10 @@ fn unit(kind: u8, structure: u8, blocks: &[&str]) -> Vec<u8> {
         0,
         0,
     ]);
-    let mut slice = vec!["01000 0"];
-    slice.extend_from_slice(blocks);
-    for row in 1..=if structure == 3 { 2 } else { 1 } {
-        data.extend([0, 0, 1, row]);
+    for (row, blocks) in rows.iter().enumerate() {
+        let mut slice = vec!["01000 0"];
+        slice.extend_from_slice(blocks);
+        data.extend([0, 0, 1, row as u8 + 1]);
         data.extend(pack(&slice));
     }
     data
@@ -116,6 +124,128 @@ fn ip_can_only_predict_from_its_own_first_field() {
             );
             dec.push(&key(first)).unwrap();
             dec.decode(&last).unwrap();
+        }
+    }
+}
+
+#[test]
+fn prediction_counts_merge_both_frame_rows_and_both_field_parities() {
+    // H.262 §§6.3.3, 7.6. A height of 34 pads to four frame rows. Only
+    // the right macroblock in one of the last two rows reaches 130.
+    let mut start = seq(32);
+    start[6] = 34;
+    start.extend(unit_rows(1, 3, &[&["1 1 0", FLAT, "1 1 0", FLAT][..]; 4]));
+    let reset = &["1 00011 0", FLAT, "1 00011 0", FLAT][..];
+    let partial = &["1 00011 0", FLAT, FRAME_COPY][..];
+    let copy = unit_rows(2, 3, &[&[FRAME_COPY, FRAME_COPY][..]; 4]);
+    for rows in [
+        [reset, reset, partial, reset],
+        [reset, reset, reset, partial],
+    ] {
+        let p = unit_rows(2, 3, &rows);
+        for (first, same) in [(1, TOP), (2, BOTTOM)] {
+            let a = unit_rows(2, first, &[&[same, same][..]; 2]);
+            let b = unit_rows(2, 3 - first, &[&["1 00011", FLAT, "1 00011", FLAT][..]; 2]);
+            for bundled in [false, true] {
+                let mut d = Decoder::new().check_prediction_counts();
+                d.decode(&start).unwrap();
+                for _ in 0..130 {
+                    d.decode(&p).unwrap();
+                }
+                if bundled {
+                    d.decode(&[&a[..], &b].concat()).unwrap();
+                } else {
+                    assert!(d.push(&a).unwrap().is_none());
+                    assert_eq!(d.prediction_counts().unwrap().maximum, 131);
+                    d.decode(&b).unwrap();
+                }
+                assert_eq!(
+                    d.prediction_counts().unwrap(),
+                    PredictionCounts {
+                        macroblocks: if bundled { 8 } else { 4 },
+                        maximum: if bundled { 131 } else { 0 },
+                        ..Default::default()
+                    }
+                );
+                // The second field reset every position. The last two rows
+                // must still inherit 131 on the right from the first field.
+                d.decode(&copy).unwrap();
+                assert_eq!(
+                    d.prediction_counts().unwrap(),
+                    PredictionCounts {
+                        macroblocks: 8,
+                        maximum: 132,
+                        violations: 2,
+                        indeterminate: 0,
+                        first_violation: Some(PredictionPosition {
+                            column: 1,
+                            row: 2,
+                            picture_structure: 3,
+                        }),
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prediction_counts_follow_coded_fields_across_ip_and_pp_pairs() {
+    for (first, same, other) in [(1, TOP, BOTTOM), (2, BOTTOM, TOP)] {
+        let a = key(first);
+        let b = unit(2, 3 - first, &[same]);
+        let first_p = unit(2, first, &[same]);
+        let second_p = unit(2, 3 - first, &[other]);
+        let pair = [&first_p[..], &second_p].concat();
+        for bundled in [false, true] {
+            let mut d = DisplayDecoder::new().check_prediction_counts();
+            if bundled {
+                d.push(&[&a[..], &b].concat(), ()).unwrap();
+            } else {
+                d.push(&a, ()).unwrap();
+                assert_eq!(d.prediction_counts().unwrap(), PredictionCounts::default());
+                d.push(&b, ()).unwrap();
+            }
+            assert_eq!(
+                d.prediction_counts().unwrap(),
+                PredictionCounts {
+                    macroblocks: 1,
+                    maximum: 1,
+                    ..Default::default()
+                }
+            );
+            // This time the second field holds the larger value. The
+            // report describes the input even when output is delayed.
+            let (_, prior) = d.push(&unit(2, 3, &[FRAME_COPY]), ()).unwrap().unwrap();
+            assert_eq!(prior.picture.coding_type, 1);
+            assert_eq!(d.prediction_counts().unwrap().maximum, 2);
+            // Each P-field selects its own parity in the previous frame.
+            // Counts still advance once per field in coded order.
+            for _ in 0..64 {
+                d.push(&pair, ()).unwrap();
+            }
+            assert_eq!(d.prediction_counts().unwrap().maximum, 130);
+            if bundled {
+                d.push(&pair, ()).unwrap();
+            } else {
+                assert!(d.push(&first_p, ()).unwrap().is_none());
+                assert_eq!(d.prediction_counts().unwrap().maximum, 131);
+                d.push(&second_p, ()).unwrap();
+            }
+            assert_eq!(
+                d.prediction_counts().unwrap(),
+                PredictionCounts {
+                    macroblocks: if bundled { 2 } else { 1 },
+                    maximum: 132,
+                    violations: 1,
+                    indeterminate: 0,
+                    first_violation: Some(PredictionPosition {
+                        column: 0,
+                        row: 0,
+                        picture_structure: 3 - first,
+                    }),
+                }
+            );
         }
     }
 }
@@ -317,7 +447,7 @@ fn mutated_pairs_recover_on_an_independent_sequence() {
         unit(3, 2, &["1 10 01 1 1 1 0 1 1"]),
         unit(2, 3, &["1 001 11 1 0 1 0"]),
     ];
-    let mut d = DisplayDecoder::new();
+    let mut d = DisplayDecoder::new().check_prediction_counts();
     for _ in 0..cases {
         let index = next() % inputs.len();
         for (i, data) in inputs[..index].iter().enumerate() {
@@ -337,6 +467,7 @@ fn mutated_pairs_recover_on_an_independent_sequence() {
         let _ = d.push(&bad, index);
         d.push(&inputs[0], 10).unwrap();
         d.push(&inputs[1], 11).unwrap();
+        assert_eq!(d.prediction_counts(), Some(Default::default()));
         let (tag, frame) = d.drain().unwrap();
         assert_eq!(tag, 10);
         assert_eq!(frame.cr.data()[..8], [125; 8]);
@@ -352,7 +483,7 @@ fn paired_buffers_are_atomic_and_never_combine_multiple_frames() {
     expect_lines(dec.decode(&pair).unwrap(), true);
     let mut intra = IntraDecoder::new();
     expect_lines(intra.decode(&pair).unwrap(), true);
-    let mut d = DisplayDecoder::new();
+    let mut d = DisplayDecoder::new().check_prediction_counts();
     d.push(&a, 1).unwrap();
     // Independently headed pair replaces a prior incomplete first field.
     assert!(d.push(&pair, 2).unwrap().is_none());
@@ -362,8 +493,12 @@ fn paired_buffers_are_atomic_and_never_combine_multiple_frames() {
     let (tag, f) = d.push(&predicted, 3).unwrap().unwrap();
     assert_eq!(tag, 2);
     expect_lines(f, true);
+    assert_eq!(d.prediction_counts().unwrap().macroblocks, 2);
     let same = unit(1, 1, &["1 1", FLAT]);
     for invalid in [
+        // A valid first P-field alone must not publish a report for a
+        // bundled pair rejected because both fields have the same parity.
+        [unit(2, 1, &[TOP]), unit(2, 1, &[TOP])].concat(),
         [&a[..], &same].concat(),
         [&a[..], &b[..b.len() - 1]].concat(),
         [&pair[..], &b].concat(),
@@ -372,6 +507,7 @@ fn paired_buffers_are_atomic_and_never_combine_multiple_frames() {
         [&a[..], &pair].concat(),
     ] {
         assert!(d.push(&invalid, 4).is_err());
+        assert_eq!(d.prediction_counts(), Some(Default::default()));
         assert_eq!(d.pending_field(), None);
         assert_eq!(d.pending(), Some(&3));
     }

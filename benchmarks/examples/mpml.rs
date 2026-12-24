@@ -2,7 +2,7 @@
 //! tightly packed I420 reference and explicit limits enable a pixel check.
 //! Never silently treat successful parsing as a decoder conformance verdict.
 #![forbid(unsafe_code)]
-use mpeg2::video::{DisplayDecoder, Frame, Parser, Reject, Step};
+use mpeg2::video::{DisplayDecoder, Frame, Parser, PredictionCounts, Reject, Step};
 use std::io::{BufReader, Read};
 use std::{env, fs::File, process::ExitCode};
 
@@ -17,8 +17,43 @@ struct Stats {
     kinds: [usize; 4],
     padding: usize,
     headers: usize,
+    prediction_macroblocks: u64,
+    prediction_max: u8,
+    prediction_violations: u64,
+    prediction_indeterminate: u64,
     worst_peak: [u8; 3],
     worst_mean: [f64; 3],
+}
+
+impl Stats {
+    fn record_predictions(&mut self, counts: PredictionCounts, offset: usize) {
+        if self.prediction_violations == 0
+            && let Some(p) = counts.first_violation
+        {
+            eprintln!(
+                "first prediction_count >= 132 at byte {offset}, AU {}, MB ({}, {}), picture_structure={}",
+                self.coded, p.column, p.row, p.picture_structure
+            );
+        }
+        self.prediction_macroblocks += u64::from(counts.macroblocks);
+        self.prediction_max = self.prediction_max.max(counts.maximum);
+        self.prediction_violations += u64::from(counts.violations);
+        self.prediction_indeterminate += u64::from(counts.indeterminate);
+    }
+
+    // Keep diagnostics independent even if one stream has multiple issues.
+    // The batch runner uses this primary status only after a complete decode.
+    fn input_warning(&self) -> Option<&'static str> {
+        if self.prediction_violations != 0 {
+            Some("prediction")
+        } else if self.prediction_indeterminate != 0 {
+            Some("prediction_indeterminate")
+        } else if self.headers != 0 {
+            Some("profile")
+        } else {
+            None
+        }
+    }
 }
 
 struct Reference<R> {
@@ -70,7 +105,9 @@ fn run<R: Read>(
     // Measure reconstruction even when the aspect code is reserved. The
     // separate profile check below still fails the overall verdict.
     let mut parser = Parser::new().allow_reserved_aspect_ratio();
-    let mut decoder = DisplayDecoder::new().allow_reserved_aspect_ratio();
+    let mut decoder = DisplayDecoder::new()
+        .allow_reserved_aspect_ratio()
+        .check_prediction_counts();
     let mut offset = 0;
     let mut group = 0;
     let mut last = None;
@@ -138,6 +175,14 @@ fn run<R: Read>(
         {
             emit(tag, frame, stats)?;
         }
+        // §7.6 counts belong to the coded AU, including a first field.
+        // The frame just emitted may be an earlier reference picture.
+        stats.record_predictions(
+            decoder
+                .prediction_counts()
+                .ok_or("missing prediction_count report")?,
+            offset,
+        );
         stats.coded += 1;
         stats.fields += usize::from(unit.picture.picture_structure != 3);
         offset += unit.size;
@@ -210,6 +255,13 @@ fn execute() -> Result<ExitCode, String> {
         "coded={} fields={} frames={} ipbd={:?} padding={} header_warnings={}",
         stats.coded, stats.fields, stats.frames, stats.kinds, stats.padding, stats.headers
     );
+    println!(
+        "prediction_macroblocks={} prediction_max={} prediction_violations={} prediction_indeterminate={}",
+        stats.prediction_macroblocks,
+        stats.prediction_max,
+        stats.prediction_violations,
+        stats.prediction_indeterminate
+    );
     if compared {
         println!(
             "peak_y_cb_cr={:?} worst_frame_mae_y_cb_cr={:.8?}",
@@ -217,10 +269,10 @@ fn execute() -> Result<ExitCode, String> {
         );
     }
     result?;
-    // Exit 2 lets the batch runner compare pixels even after a profile
-    // violation. A decoding or comparison error above always takes priority.
-    if stats.headers != 0 {
-        eprintln!("input outside selected profile/level bounds");
+    // Exit 2 lets the batch runner compare pixels despite input warnings.
+    // A decoding or comparison error above always takes priority.
+    if let Some(warning) = stats.input_warning() {
+        println!("input_warning={warning}");
         return Ok(ExitCode::from(2));
     }
     println!(
@@ -245,6 +297,10 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "../../tests/pictures/refresh.rs"]
+mod refresh;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     const KEY: &[u8] = &[
@@ -252,6 +308,62 @@ mod tests {
         0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8, 0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0x41, 0x80, 0, 0, 1, 1,
         0x13, 0x34, 0xa5, 0x2a, 0xa2,
     ];
+
+    #[test]
+    fn prediction_warnings_preserve_frame_count_and_pixel_checks() {
+        let mut coded = refresh::key();
+        for tr in 1..=131 {
+            coded.extend(refresh::copy(tr));
+        }
+        let mut below = Stats::default();
+        run::<&[u8]>(&coded, None, &mut below).unwrap();
+        assert_eq!(below.input_warning(), None);
+        assert_eq!(below.prediction_max, 131);
+
+        // Only the right macroblock reaches 132. The following refresh
+        // brings it back to zero but must not erase the earlier violation.
+        coded.extend(refresh::left(132));
+        coded.extend(refresh::right(133));
+        let mut stats = Stats::default();
+        run::<&[u8]>(&coded, None, &mut stats).unwrap();
+        assert_eq!(stats.input_warning(), Some("prediction"));
+        assert_eq!((stats.frames, stats.headers), (134, 0));
+        assert_eq!(stats.prediction_macroblocks, 133 * 2);
+        assert_eq!(
+            (stats.prediction_max, stats.prediction_violations),
+            (132, 1)
+        );
+        assert_eq!(stats.prediction_indeterminate, 0);
+
+        let reference = vec![128; 134 * 32 * 16 * 3 / 2];
+        let bad = Reference {
+            input: reference.as_slice(),
+            peak: 0,
+            mean: 0.0,
+            failed: None,
+        };
+        let mut stats = Stats::default();
+        let error = run(&coded, Some(bad), &mut stats).unwrap_err();
+        assert!(error.contains("frame 132 Y"), "{error}");
+        assert_eq!((stats.frames, stats.prediction_violations), (134, 1));
+    }
+
+    #[test]
+    fn indeterminate_predictions_cannot_pass_as_verified() {
+        let mut stats = Stats::default();
+        stats.record_predictions(
+            PredictionCounts {
+                macroblocks: 2,
+                maximum: 1,
+                violations: 0,
+                indeterminate: 1,
+                first_violation: None,
+            },
+            0,
+        );
+        assert_eq!(stats.prediction_macroblocks, 2);
+        assert_eq!(stats.input_warning(), Some("prediction_indeterminate"));
+    }
 
     #[test]
     fn profile_violations_do_not_hide_reconstruction_errors() {
@@ -263,6 +375,7 @@ mod tests {
             assert_eq!(result.is_ok(), code != 0);
             assert_eq!(stats.frames, usize::from(code != 0));
             assert_eq!(stats.headers, usize::from(code >= 4));
+            assert_eq!(stats.input_warning(), (code >= 4).then_some("profile"));
         }
         let mut reserved = KEY.to_vec();
         reserved[7] = 0x83;

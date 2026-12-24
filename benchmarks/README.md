@@ -535,6 +535,29 @@ aktiv. Durch die Rotation können nach wiederholtem Referenzverlust alle
 drei Bildpuffer die zusätzliche Kapazität behalten. In der 720 × 576-Probe
 waren das zusammen 2.060.640 Byte Pufferkapazität.
 
+### M5h mit optionaler Prüfung der Prädiktionszähler
+
+Für den Vergleich mit M5g (`2001aea`) haben wir die drei Eingaben aus M5f
+erneut auf CPU 6 mit Rust 1.100.1 und `-O` decodiert. Die beiden M5h-Modi
+liefen im selben Programm mit einer Laufzeitoption. Die Tabelle zeigt
+den Median von 18 paarweisen Durchsatzänderungen je Eingabe. Jede der
+sechs möglichen Ausführungsreihenfolgen kam dreimal vor. Pro Prozess
+verwendeten wir den Median aus sieben Messungen. Die Prüfsummen aller
+Bildebenen blieben gleich.
+
+| Eingabe | M5h ohne Prüfung gegenüber M5g | M5h mit Prüfung gegenüber M5g |
+| --- | ---: | ---: |
+| MPEG-2 progressiv, 300 Bilder | +0,10 % | −0,17 % |
+| MPEG-2 mit Zeilensprung, 300 Bilder | +0,74 % | +0,64 % |
+| MPEG-1 progressiv, 60 Bilder | +0,50 % | −0,40 % |
+
+Alle Änderungen lagen innerhalb der jeweiligen medianen absoluten
+Abweichung. Auf Linux x86-64 wuchs `Decoder` von 432 auf 472 Byte und
+`DisplayDecoder<()>` von 496 auf 536 Byte. Nur die aktive Prüfung legt
+beim ersten MPEG-2-P-Bild ein Raster mit drei Byte je Makroblock an.
+Bei 720 × 576 sind das 45 × 36 × 3 = 4.860 Byte. Die Kapazität bleibt
+für die nächsten Bilder erhalten.
+
 ### Frühere Vergleichsmessung mit Teststrom A (nur I-Bilder)
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen

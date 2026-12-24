@@ -15,7 +15,7 @@ import zlib
 MAX_BYTES = 128 * 1024 * 1024
 DECODER = Path(__file__).resolve().parent / "target/release/examples/mpml"
 EXPECTED = {"regular": 43, "twilight_zone": 5}
-PROFILE_ONLY = 2  # Complete decode with out-of-profile headers (examples/mpml.rs).
+INPUT_WARNING = 2  # Completed despite a header or prediction_count warning.
 
 
 def unpack(archive, target):
@@ -42,12 +42,21 @@ def check(archive, args):
                 [args.decoder, es, *params], cwd=work, capture_output=True,
                 text=True, errors="replace", timeout=90,
             )
-            if result.returncode not in (0, 1, PROFILE_ONLY):
+            if result.returncode not in (0, 1, INPUT_WARNING):
                 raise ValueError(f"decoder exited with {result.returncode}")
             info = " ".join((result.stdout + result.stderr).split())
-            return result.returncode, info
+            warning = None
+            if result.returncode == INPUT_WARNING:
+                # Older binaries used exit 2 exclusively for header warnings.
+                warning = next(
+                    (line.removeprefix("input_warning=") for line in result.stdout.splitlines()
+                     if line.startswith("input_warning=")), "profile",
+                )
+                if warning not in ("profile", "prediction", "prediction_indeterminate"):
+                    raise ValueError(f"unrecognized input warning {warning!r}")
+            return result.returncode, warning, info
 
-        decoded, info = decode()
+        decoded, warning, info = decode()
         if decoded == 1:
             return digest, "decode", info
         if args.reference:
@@ -64,12 +73,10 @@ def check(archive, args):
         )
         if result.returncode or not ref.is_file() or not ref.stat().st_size:
             return digest, "reference", f"no usable reference (exit {result.returncode}) | {info}"
-        compared, info = decode(ref, "3", "0.10")
+        compared, second_warning, info = decode(ref, "3", "0.10")
         if compared == 1:
             return digest, "comparison", info
-        if PROFILE_ONLY in (decoded, compared):
-            return digest, "profile", info
-        return digest, "ok", info
+        return digest, second_warning or warning or "ok", info
 
 
 def main():
