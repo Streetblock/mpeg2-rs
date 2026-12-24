@@ -1,7 +1,7 @@
 //! Timed region includes table acquisition, continuity, PES and callback
 //! delivery. A consumer reads lengths, not the contents of every payload.
 use mpeg2::ts::{
-    Packet,
+    Packet, Synchronizer,
     demux::{Demuxer, Event},
 };
 use mpeg2ts_reader::mpegts_crc::sum32;
@@ -18,18 +18,44 @@ fn table(pid: u8, section: &[u8]) -> [u8; 188] {
     packet
 }
 
-fn scan(input: &[[u8; 188]]) -> usize {
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Packet,
+    Block,
+    Bytes,
+}
+
+fn scan(input: &[[u8; 188]], mode: Input) -> usize {
     let mut total = 0;
     let mut demux = Demuxer::new();
     let mut count = |event: Event<'_>| match event {
         Event::Data { bytes, .. } => total += bytes.len(),
-        Event::Issue { .. } | Event::PesAborted { .. } => panic!("{event:?}"),
+        Event::Issue { .. } | Event::PesAborted { .. } | Event::Skipped { .. } => {
+            panic!("{event:?}")
+        }
         _ => {}
     };
-    for frame in input {
-        demux.push(Packet::parse(frame).unwrap(), &mut count);
+    match mode {
+        Input::Packet => {
+            for frame in input {
+                demux.push(Packet::parse(frame).unwrap(), &mut count);
+            }
+            demux.finish(count);
+        }
+        Input::Block => {
+            for block in input.chunks(87) {
+                demux.push_packets(block.iter().map(|p| Packet::parse(p).unwrap()), &mut count);
+            }
+            demux.finish(count);
+        }
+        Input::Bytes => {
+            let mut sync = Synchronizer::new();
+            for bytes in input.as_flattened().chunks(16384) {
+                demux.feed(&mut sync, bytes, &mut count);
+            }
+            demux.finish_stream(&mut sync, count);
+        }
     }
-    demux.finish(count);
     total
 }
 
@@ -53,19 +79,26 @@ fn main() {
         data.push(frame);
     }
     let expected = 184 * PACKETS - 14 * (PACKETS / 16);
-    assert_eq!(scan(&data), expected);
-    let mut times = [0.0; 15];
-    for time in &mut times {
-        let start = Instant::now();
-        for _ in 0..8 {
-            assert_eq!(scan(black_box(&data)), expected);
-        }
-        *time = start.elapsed().as_secs_f64() / 8.0;
+    let modes = [Input::Packet, Input::Block, Input::Bytes];
+    let mut times = [[0.0; 3]; 15];
+    for mode in modes {
+        assert_eq!(scan(&data, mode), expected);
     }
-    times.sort_unstable_by(f64::total_cmp);
-    let ns = times[7] * 1e9 / data.len() as f64;
-    println!(
-        "{} TS packets, {expected} payload bytes, {ns:.2} ns/packet",
-        data.len()
-    );
+    for (round, samples) in times.iter_mut().enumerate() {
+        for step in 0..modes.len() {
+            let i = (step + round) % modes.len();
+            let start = Instant::now();
+            for _ in 0..8 {
+                assert_eq!(scan(black_box(&data), modes[i]), expected);
+            }
+            samples[i] = start.elapsed().as_secs_f64() / 8.0;
+        }
+    }
+    println!("{} TS packets, {expected} payload bytes", data.len());
+    for (i, mode) in modes.into_iter().enumerate() {
+        let mut samples = times.map(|row| row[i]);
+        samples.sort_unstable_by(f64::total_cmp);
+        let ns = samples[7] * 1e9 / data.len() as f64;
+        println!("{mode:?}: {ns:.2} ns/packet");
+    }
 }

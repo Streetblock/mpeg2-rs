@@ -78,6 +78,7 @@ impl<'a> Packet<'a> {
     /// assert_eq!(field.pcr().unwrap().ticks_27mhz(), 902);
     /// assert_eq!(packet.payload().unwrap(), Some(&frame[12..]));
     /// ```
+    #[inline]
     pub fn adaptation_field(&self) -> Result<Option<AdaptationField<'a>>, FieldError> {
         use AdaptationFieldControl::*;
         let length = self.0[4];
@@ -104,6 +105,7 @@ impl<'a> Packet<'a> {
     }
 
     // Let the demuxer read PCR and payload without parsing the field twice.
+    #[inline]
     pub(super) fn payload_after(&self, field: Option<&AdaptationField<'a>>) -> Option<&'a [u8]> {
         let start = match field {
             Some(field) => 5 + field.as_bytes().len(),

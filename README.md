@@ -86,7 +86,14 @@ CRC-checked PMT before routing the new tracks. It retains up to 256 program
 entries and 64 tracks for one selected program. Larger maps produce an
 explicit error. These are implementation limits.
 
-- Pass each synchronized `Packet` to `push`. `PesStart` includes the raw
+- For arbitrary input chunks, call `demux.feed(&mut sync, bytes, &mut handle)`
+  with the same `Synchronizer`, then `demux.finish_stream(&mut sync, handle)`
+  at EOF. `Skipped` reports lost framing. Continuity checks still apply per PID.
+- For framed input, pass one `Packet` to `push` or an iterator of packets to
+  `push_packets`, then call `finish` at EOF. Both deliver the same events.
+  The block APIs borrow the latest packet in a continuous run of plain PES
+  payloads and keep one copy when the run ends for exact duplicate detection.
+- `PesStart` includes the raw
   header and extended PTS/DTS in 90 kHz ticks. `Pcr` uses 27 MHz ticks.
   Timestamps share the program clock epoch. Rollover correction assumes
   the nearest epoch, so gaps exceeding half a wrap need a fresh time anchor.
@@ -94,9 +101,8 @@ explicit error. These are implementation limits.
   until `PesEnd`. If a stream is interrupted, discard that PID's pending
   fragments on `PesAborted`. The example writes immediately and cannot undo
   earlier writes. Discard its output if extraction fails.
-- Drain `Synchronizer::finish` into the demuxer first, then call
-  `Demuxer::finish` to close unbounded PES packets and report truncated input.
-  On seek, reset both without draining. The requested program is preserved.
+- Draining closes unbounded PES packets and reports truncated input.
+  On seek, reset both objects without draining. The requested program is preserved.
 
 For a single known PES PID, `ts::pes::PesAssembler` needs no heap. It buffers
 at most 264 header bytes. A caller using it directly handles continuity,
@@ -223,10 +229,15 @@ and 5.9–6.1 ns/packet for 16 KiB chunks. The synchronizer occupied 648 bytes.
 These measurements exclude I/O and processing the contents of the payload.
 
 `cargo bench --locked --features alloc --bench demux` measures program
-discovery, continuity checks and PES delivery on 32,770 aligned TS packets
-with one video stream. The initial local median was 18.7 ns per packet.
-Peak process RSS was about 8 MiB including the synthetic input. The consumer
-counts payload bytes. This benchmark excludes synchronization and decoding.
+discovery, continuity checks and PES delivery on 32,770 synthetic TS packets
+with one video stream. It rotates between single packets, blocks of 87
+packets and 16 KiB byte chunks. Only the last path includes synchronization.
+The consumer counts payload bytes. No video decoding is included.
+
+The separate `benchmarks` workspace in the source checkout compares complete
+PES delivery, checks bytes and timestamps, and measures plugin throughput
+and peak RSS. See the [M3.1 measurements](benchmarks/README.md) for the
+comparison against M3, `mpeg2ts-reader` and GStreamer's `tsdemux`.
 
 The first plugin baseline used a 60-second MPEG-2 video TS (46,455,552 bytes,
 352 × 288, 25 fps, 6 Mbit/s target, synthetic snow). On the same Linux CPU

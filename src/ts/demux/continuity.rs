@@ -36,6 +36,20 @@ impl Counter {
         self.can_repeat = false;
     }
 
+    #[inline]
+    pub(super) fn last(&self) -> Option<u8> {
+        self.last
+    }
+
+    #[inline]
+    pub(super) fn remember_payload(&mut self, packet: Packet<'_>) {
+        self.last = Some(packet.continuity_counter());
+        self.can_repeat = true;
+        self.repeated = false;
+        self.packet.copy_from_slice(packet.as_bytes());
+    }
+
+    #[inline]
     pub(super) fn check(&mut self, packet: Packet<'_>, payload: bool, pcr: bool) -> Status {
         let cc = packet.continuity_counter();
         let data = packet.as_bytes();
@@ -55,11 +69,12 @@ impl Counter {
                 };
             }
         }
-        let previous = self.last.replace(cc);
-        self.can_repeat = payload;
-        self.repeated = false;
+        let previous = self.last;
         if payload {
-            self.packet.copy_from_slice(data);
+            self.remember_payload(packet);
+        } else {
+            self.last = Some(cc);
+            self.can_repeat = false;
         }
         if let Some(last) = previous {
             let expected = (last + u8::from(payload)) & 15;

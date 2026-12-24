@@ -251,6 +251,7 @@ impl Outputs {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn handle(
         &mut self,
         element: &TsDemux,
@@ -259,7 +260,35 @@ impl Outputs {
         if element.flushing() {
             return Err(gst::FlowError::Flushing);
         }
+        // Most events append one TS payload. Keep pad and clock management
+        // out of that path, including when the same PES spans many buffers.
+        let Event::Data { pid, bytes } = event else {
+            return self.handle_control(element, event);
+        };
+        if let Some(track) = self.tracks.iter_mut().find(|t| t.pid == pid)
+            && let Some(pes) = &mut track.pending
+        {
+            if bytes.len() > MAX_PES - pes.bytes.len() || bytes.len() > MAX_PENDING - self.pending {
+                track.take(&mut self.pending);
+                track.discont = true;
+                gst::warning!(LOG, imp = element, "Dropping oversized PES on PID {pid}");
+            } else {
+                pes.bytes.extend_from_slice(bytes);
+                self.pending += bytes.len();
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_control(
+        &mut self,
+        element: &TsDemux,
+        event: Event<'_>,
+    ) -> Result<(), gst::FlowError> {
         match event {
+            Event::Skipped { offset, len } => {
+                gst::warning!(LOG, imp = element, "Lost {len} bytes at offset {offset}");
+            }
             Event::Selection(selection) => {
                 let program = selection.map(|p| p.number);
                 if self.program != program {
@@ -297,22 +326,6 @@ impl Outputs {
                         // packets grow incrementally under both limits below.
                         bytes: Vec::with_capacity(usize::from(header.payload_len.unwrap_or(0))),
                     });
-                }
-            }
-            Event::Data { pid, bytes } => {
-                if let Some(track) = self.tracks.iter_mut().find(|t| t.pid == pid)
-                    && let Some(pes) = &mut track.pending
-                {
-                    if bytes.len() > MAX_PES - pes.bytes.len()
-                        || bytes.len() > MAX_PENDING - self.pending
-                    {
-                        track.take(&mut self.pending);
-                        track.discont = true;
-                        gst::warning!(LOG, imp = element, "Dropping oversized PES on PID {pid}");
-                    } else {
-                        pes.bytes.extend_from_slice(bytes);
-                        self.pending += bytes.len();
-                    }
                 }
             }
             Event::PesEnd { pid } => {

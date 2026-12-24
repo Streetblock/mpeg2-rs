@@ -1,0 +1,23 @@
+# This workspace is deliberately independent of the library and plugin.
+[workspace]
+resolver = "3"
+
+[package]
+name = "mpeg2-comparison"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mpeg2 = { path = "..", features = ["alloc"] }
+mpeg2ts-reader = "=0.18.2"
+mpeg2ts = "=0.6.1"
+transmux = { version = "=0.35.4", default-features = false }
+broadcast-core = { version = "=0.1.2", default-features = false }
+
+[dev-dependencies]
+oxideav-mpeg12video = "=0.0.15"
+filmcraft-mpeg2v = { version = "=0.9.0", default-features = false }
+gst = { package = "gstreamer", version = "0.25", features = ["v1_20"] }
+gst-check = { package = "gstreamer-check", version = "0.25", features = ["v1_20"] }

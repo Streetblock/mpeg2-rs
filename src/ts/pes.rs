@@ -145,6 +145,22 @@ impl PesAssembler {
         self.push_for_stream(start, bytes, true, emit);
     }
 
+    // A nonempty continuation strictly inside the current body cannot
+    // complete the PES or change timestamps. Leave the final fragment,
+    // a split header and every new start to the normal state machine.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(super) fn consume_continuation(&mut self, n: usize) -> bool {
+        match &mut self.state {
+            State::Data(Some(left)) if n < usize::from(*left) => {
+                *left -= n as u16;
+                true
+            }
+            State::Data(None) => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn push_for_stream<'a>(
         &mut self,
         start: bool,

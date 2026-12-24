@@ -98,7 +98,7 @@ pub struct Synchronizer {
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     fixed: Option<FrameFormat>,
     locked: Option<FrameFormat>,
     previous: Option<FrameFormat>,
@@ -143,12 +143,33 @@ impl Synchronizer {
     ///
     /// Contiguous frames are read directly from the input. Only a bounded
     /// suffix and lookahead at chunk boundaries need temporary storage.
-    pub fn feed(&mut self, mut input: &[u8], mut emit: impl FnMut(SyncEvent<'_>)) {
+    pub fn feed(&mut self, input: &[u8], mut emit: impl FnMut(SyncEvent<'_>)) {
+        self.feed_with(input, |state, bytes| state.consume(bytes, false, &mut emit));
+    }
+
+    // Each call can borrow packets from one contiguous slice until it returns.
+    // The next slice may reuse the internal boundary buffer.
+    pub(super) fn feed_with(
+        &mut self,
+        mut input: &[u8],
+        mut consume: impl FnMut(&mut State, &[u8]) -> usize,
+    ) {
         while self.buffered != 0 && !input.is_empty() {
-            let count = input.len().min(CAPACITY - self.buffered);
+            // Once locked, copy only through the next sync byte. If that
+            // wasn't enough to confirm the boundary, allow a full probe.
+            let target = self
+                .state
+                .locked
+                .map_or(CAPACITY, |f| f.frame_len() + f.sync_offset() + 1);
+            let limit = if self.buffered < target {
+                target
+            } else {
+                CAPACITY
+            };
+            let count = input.len().min(limit - self.buffered);
             let end = self.buffered + count;
             self.buffer[self.buffered..end].copy_from_slice(&input[..count]);
-            let used = self.state.consume(&self.buffer[..end], false, &mut emit);
+            let used = consume(&mut self.state, &self.buffer[..end]);
             if used >= self.buffered {
                 // Any unused lookahead is still present in the caller's slice.
                 input = &input[used - self.buffered..];
@@ -162,7 +183,7 @@ impl Synchronizer {
             input = &input[count..];
         }
         if !input.is_empty() {
-            let used = self.state.consume(input, false, &mut emit);
+            let used = consume(&mut self.state, input);
             let tail = &input[used..];
             self.buffer[..tail.len()].copy_from_slice(tail);
             self.buffered = tail.len();
@@ -209,7 +230,7 @@ impl State {
         self.offset = self.offset.saturating_add(count as u64);
     }
 
-    fn report_skip(&mut self, emit: &mut impl FnMut(SyncEvent<'_>)) {
+    fn report_skip<'a>(&mut self, emit: &mut impl FnMut(SyncEvent<'a>)) {
         if self.skipped != 0 {
             emit(SyncEvent::Skipped {
                 offset: self.offset - self.skipped,
@@ -220,11 +241,11 @@ impl State {
     }
 
     // Consume every unambiguous prefix. A full buffer always makes progress.
-    fn consume(
+    pub(super) fn consume<'a>(
         &mut self,
-        mut bytes: &[u8],
+        mut bytes: &'a [u8],
         eof: bool,
-        emit: &mut impl FnMut(SyncEvent<'_>),
+        emit: &mut impl FnMut(SyncEvent<'a>),
     ) -> usize {
         let start = bytes.len();
         while !bytes.is_empty() {
@@ -262,7 +283,7 @@ impl State {
                 }
                 break;
             }
-            let Ok(packet) = Packet::parse(&bytes[..size]) else {
+            let Ok(mut packet) = Packet::parse(&bytes[..size]) else {
                 self.locked = None;
                 continue;
             };
@@ -308,13 +329,24 @@ impl State {
 
             self.report_skip(emit);
             self.previous = Some(format);
-            emit(SyncEvent::Packet {
-                offset: self.offset,
-                format,
-                packet,
-            });
-            self.offset = self.offset.saturating_add(size as u64);
-            bytes = &bytes[size..];
+            // Keep the stride for a run of confirmed boundaries. Leave the
+            // first uncertain frame untouched for recovery or EOF handling.
+            loop {
+                emit(SyncEvent::Packet {
+                    offset: self.offset,
+                    format,
+                    packet,
+                });
+                self.offset = self.offset.saturating_add(size as u64);
+                bytes = &bytes[size..];
+                if self.locked.is_none() || bytes.get(size + sync) != Some(&0x47) {
+                    break;
+                }
+                let Ok(next) = Packet::parse(&bytes[..size]) else {
+                    break;
+                };
+                packet = next;
+            }
         }
         start - bytes.len()
     }

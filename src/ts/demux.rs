@@ -6,7 +6,7 @@ mod continuity;
 mod psi;
 mod time;
 use super::{
-    ClockReference, FieldError, Packet,
+    AdaptationFieldControl, ClockReference, FieldError, Packet, SyncEvent, Synchronizer,
     pes::{PesAssembler, PesError, PesEvent, PesHeader},
 };
 use alloc::vec::Vec;
@@ -78,6 +78,15 @@ pub enum Issue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event<'a> {
+    /// Bytes discarded by the synchronizer in [`Demuxer::feed`] or
+    /// [`Demuxer::finish_stream`]. Informational only: continuity is checked
+    /// separately per PID. Packet-based input never emits this event.
+    Skipped {
+        /// Absolute offset of the first skipped byte.
+        offset: u64,
+        /// Number of skipped bytes.
+        len: u64,
+    },
     /// A complete, current PAT passed the CRC and consistency checks.
     Pat {
         /// Transport stream identifier.
@@ -264,6 +273,8 @@ pub struct Demuxer {
     // the compact stream metadata, not each track's packet/header buffers.
     streams: Vec<Stream>,
     tracks: Vec<Track>,
+    // A hint only. Check it against the current PMT even after a remap.
+    last_track: usize,
 }
 
 impl Default for Demuxer {
@@ -289,6 +300,7 @@ impl Demuxer {
             timeline: Timeline::default(),
             streams: Vec::new(),
             tracks: Vec::new(),
+            last_track: 0,
         }
     }
 
@@ -436,7 +448,140 @@ impl Demuxer {
     /// Consumes one framed packet. Only the PAT, selected PMT, PCR and
     /// elementary PIDs are inspected. On loss, only the affected PID's
     /// partial unit is discarded. Other streams can continue normally.
-    pub fn push(&mut self, packet: Packet<'_>, mut emit: impl FnMut(Event<'_>)) {
+    #[inline]
+    pub fn push(&mut self, packet: Packet<'_>, emit: impl FnMut(Event<'_>)) {
+        self.push_packets(core::iter::once(packet), emit);
+    }
+
+    /// Consumes a block of framed packets in order, just like repeated
+    /// calls to [`Self::push`]. Input remains borrowed only for this call.
+    ///
+    /// ```
+    /// use mpeg2::ts::{Packet, demux::Demuxer};
+    /// let mut frame = [0xff; 188];
+    /// frame[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+    /// let input = [frame; 7];
+    /// let mut demux = Demuxer::new();
+    /// demux.push_packets(input.iter().map(|f| Packet::parse(f).unwrap()), |_| {});
+    /// demux.finish(|_| {});
+    /// ```
+    #[inline]
+    pub fn push_packets<'a>(
+        &mut self,
+        packets: impl IntoIterator<Item = Packet<'a>>,
+        mut emit: impl FnMut(Event<'_>),
+    ) {
+        let mut last = None;
+        for packet in packets {
+            self.push_in_run(packet, &mut last, &mut emit);
+        }
+        self.end_run(last);
+    }
+
+    /// Synchronizes and demultiplexes arbitrary input chunks. Keep the same
+    /// synchronizer for the whole stream and call [`Self::finish_stream`] at EOF.
+    /// For already framed packets use [`Self::push_packets`].
+    ///
+    /// ```
+    /// use mpeg2::ts::{Synchronizer, demux::{Demuxer, Event}};
+    /// let mut sync = Synchronizer::new();
+    /// let mut demux = Demuxer::new();
+    /// let mut skipped = 0;
+    /// let mut handle = |e: Event<'_>| {
+    ///     if let Event::Skipped { len, .. } = e {
+    ///         skipped += len;
+    ///     }
+    /// };
+    /// demux.feed(&mut sync, &[0; 12], &mut handle);
+    /// demux.finish_stream(&mut sync, handle);
+    /// assert_eq!(skipped, 12);
+    /// ```
+    pub fn feed(&mut self, sync: &mut Synchronizer, input: &[u8], mut emit: impl FnMut(Event<'_>)) {
+        sync.feed_with(input, |state, bytes| {
+            let mut last = None;
+            let used = state.consume(bytes, false, &mut |event| match event {
+                SyncEvent::Packet { packet, .. } => self.push_in_run(packet, &mut last, &mut emit),
+                SyncEvent::Skipped { offset, len } => emit(Event::Skipped { offset, len }),
+            });
+            self.end_run(last);
+            used
+        });
+    }
+
+    /// Drains the final input frames from [`Self::feed`] before closing PES
+    /// packets and resetting both the synchronizer and the demuxer.
+    pub fn finish_stream(&mut self, sync: &mut Synchronizer, mut emit: impl FnMut(Event<'_>)) {
+        sync.finish(|event| match event {
+            SyncEvent::Packet { packet, .. } => self.push(packet, &mut emit),
+            SyncEvent::Skipped { offset, len } => emit(Event::Skipped { offset, len }),
+        });
+        self.finish(emit);
+    }
+
+    // Within a run only the most recent packet can be retransmitted.
+    // Keep that packet borrowed until the run stops, then save one copy.
+    #[inline]
+    fn end_run(&mut self, last: Option<Packet<'_>>) {
+        if let Some(packet) = last {
+            self.tracks[self.last_track]
+                .counter
+                .remember_payload(packet);
+        }
+    }
+
+    #[inline]
+    fn push_in_run<'a>(
+        &mut self,
+        packet: Packet<'a>,
+        last: &mut Option<Packet<'a>>,
+        emit: &mut impl FnMut(Event<'_>),
+    ) {
+        if !packet.transport_error_indicator()
+            && !packet.payload_unit_start_indicator()
+            && packet.transport_scrambling_control() == 0
+            && packet.adaptation_field_control() == AdaptationFieldControl::PayloadOnly
+            && self.follows_track(*last, packet)
+        {
+            let bytes = &packet.as_bytes()[4..];
+            if self.tracks[self.last_track]
+                .pes
+                .consume_continuation(bytes.len())
+            {
+                *last = Some(packet);
+                emit(Event::Data {
+                    pid: packet.pid(),
+                    bytes,
+                });
+                return;
+            }
+        }
+        self.end_run(last.take());
+        self.push_general(packet, emit);
+    }
+
+    #[inline]
+    fn follows_track(&self, last: Option<Packet<'_>>, packet: Packet<'_>) -> bool {
+        // The PMT cannot change within a run. At the start of a new run,
+        // revalidate the cached index against the current map and counter.
+        let previous = if let Some(prev) = last {
+            if prev.pid() != packet.pid() {
+                return false;
+            }
+            Some(prev.continuity_counter())
+        } else {
+            if self
+                .streams
+                .get(self.last_track)
+                .is_none_or(|s| s.pid != packet.pid())
+            {
+                return false;
+            }
+            self.tracks[self.last_track].counter.last()
+        };
+        previous.is_some_and(|cc| (cc + 1) & 15 == packet.continuity_counter())
+    }
+
+    fn push_general(&mut self, packet: Packet<'_>, mut emit: impl FnMut(Event<'_>)) {
         let pid = packet.pid();
         let Some(route) = self.route(pid) else { return };
         let field = if packet.transport_error_indicator() {
@@ -538,6 +683,7 @@ impl Demuxer {
                 }
             }
             Route::Elementary(i) => {
+                self.last_track = i;
                 match self.streams[i].stream_type {
                     // H.222.0 Table 2-34. Keep non-PES data out of the PES parser.
                     0x05 | 0x0a..=0x0d | 0x13 | 0x16..=0x19 | 0x86 => {

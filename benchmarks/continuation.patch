@@ -1,0 +1,85 @@
+--- a/src/ts/demux.rs
++++ b/src/ts/demux.rs
+@@ -179,6 +179,7 @@
+         }
+     }
+
++    #[inline(always)]
+     fn process(
+         &mut self,
+         stream: &Stream,
+@@ -187,6 +188,13 @@
+         emit: &mut impl FnMut(Event<'_>),
+     ) {
+         let pid = stream.pid;
++        if let Some((false, bytes)) = fragment
++            && !bytes.is_empty()
++            && self.pes.consume_continuation(bytes.len())
++        {
++            emit(Event::Data { pid, bytes });
++            return;
++        }
+         let handle = |event: PesEvent<'_>| match event {
+             PesEvent::Start(header) => {
+                 let (pts, dts) = timeline.resolve(header);
+@@ -397,6 +405,7 @@
+         }
+     }
+
++    #[inline(always)]
+     fn route(&self, pid: u16) -> Option<Route> {
+         if pid == 0 {
+             Some(Route::Pat)
+--- a/src/ts/demux/continuity.rs
++++ b/src/ts/demux/continuity.rs
+@@ -36,6 +36,7 @@
+         self.can_repeat = false;
+     }
+
++    #[inline]
+     pub(super) fn check(&mut self, packet: Packet<'_>, payload: bool, pcr: bool) -> Status {
+         let cc = packet.continuity_counter();
+         let data = packet.as_bytes();
+--- a/src/ts/fields.rs
++++ b/src/ts/fields.rs
+@@ -78,6 +78,7 @@
+     /// assert_eq!(field.pcr().unwrap().ticks_27mhz(), 902);
+     /// assert_eq!(packet.payload().unwrap(), Some(&frame[12..]));
+     /// ```
++    #[inline]
+     pub fn adaptation_field(&self) -> Result<Option<AdaptationField<'a>>, FieldError> {
+         use AdaptationFieldControl::*;
+         let length = self.0[4];
+@@ -104,6 +105,7 @@
+     }
+
+     // Let the demuxer read PCR and payload without parsing the field twice.
++    #[inline]
+     pub(super) fn payload_after(&self, field: Option<&AdaptationField<'a>>) -> Option<&'a [u8]> {
+         let start = match field {
+             Some(field) => 5 + field.as_bytes().len(),
+--- a/src/ts/pes.rs
++++ b/src/ts/pes.rs
+@@ -145,6 +145,22 @@
+         self.push_for_stream(start, bytes, true, emit);
+     }
+
++    // A nonempty continuation strictly inside the current body cannot
++    // complete the PES or change timestamps. Leave the final fragment,
++    // a split header and every new start to the normal state machine.
++    #[cfg(feature = "alloc")]
++    #[inline(always)]
++    pub(super) fn consume_continuation(&mut self, n: usize) -> bool {
++        match &mut self.state {
++            State::Data(Some(left)) if n < usize::from(*left) => {
++                *left -= n as u16;
++                true
++            }
++            State::Data(None) => true,
++            _ => false,
++        }
++    }
++
+     pub(super) fn push_for_stream<'a>(
+         &mut self,
+         start: bool,

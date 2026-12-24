@@ -1,6 +1,6 @@
 use crate::output::{self, Outputs};
 use gst::{glib, prelude::*, subclass::prelude::*};
-use mpeg2::ts::{SyncEvent, Synchronizer, demux::Demuxer};
+use mpeg2::ts::{Synchronizer, demux::Demuxer};
 use std::sync::{
     LazyLock, Mutex,
     atomic::{AtomicBool, AtomicI32, Ordering},
@@ -43,17 +43,10 @@ impl Session {
         };
         let request = element.program.load(Ordering::Relaxed);
         demux.select_program(u16::try_from(request).ok(), &mut emit);
-        let packet = |event: SyncEvent<'_>| match event {
-            SyncEvent::Packet { packet, .. } => demux.push(packet, &mut emit),
-            SyncEvent::Skipped { offset, len } => {
-                gst::warning!(LOG, imp = element, "Lost {len} bytes at offset {offset}");
-            }
-        };
         if let Some(bytes) = input {
-            sync.feed(bytes, packet);
+            demux.feed(sync, bytes, emit);
         } else {
-            sync.finish(packet);
-            demux.finish(emit);
+            demux.finish_stream(sync, emit);
         }
         result
     }

@@ -90,6 +90,48 @@ fn matches_reference_at_every_split() {
 }
 
 #[test]
+fn locked_run_waits_for_the_next_sync_byte_and_recovers_if_it_is_damaged() {
+    for format in FORMATS {
+        let size = format.frame_len();
+        let boundary = 6 * size + format.sync_offset();
+        for damaged in [false, true] {
+            let mut input = stream(format);
+            if damaged {
+                input[boundary] = 0;
+            }
+            let mut sync = Synchronizer::new();
+            let mut index = 0;
+            let mut collect = |event: SyncEvent<'_>| {
+                let (offset, pid) = match event {
+                    SyncEvent::Packet { offset, packet, .. } => (offset, Some(packet.pid())),
+                    SyncEvent::Skipped { offset, len } => {
+                        assert_eq!(len, size as u64);
+                        (offset, None)
+                    }
+                };
+                assert_eq!(offset, (index * size) as u64);
+                assert_eq!(
+                    pid,
+                    (!(damaged && index == 6)).then_some(0x100 + index as u16)
+                );
+                index += 1;
+            };
+            sync.feed(&input[..6 * size], &mut collect);
+            assert_eq!(sync.buffered_len(), size);
+            sync.feed(&input[6 * size..boundary], &mut collect);
+            assert_eq!(sync.buffered_len(), size + format.sync_offset());
+            sync.feed(&input[boundary..=boundary], &mut collect);
+            let held = if damaged { size } else { 0 };
+            assert_eq!(sync.buffered_len(), held + format.sync_offset() + 1);
+            assert_eq!(sync.format(), Some(format));
+            sync.feed(&input[boundary + 1..], &mut collect);
+            sync.finish(collect);
+            assert_eq!(index, 12);
+        }
+    }
+}
+
+#[test]
 fn ignores_false_sync_bytes_in_leading_junk_and_m2ts_prefixes() {
     let format = FrameFormat::M2ts192;
     let mut bytes = stream(format);

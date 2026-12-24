@@ -3,7 +3,7 @@
 #![cfg(feature = "alloc")]
 
 use mpeg2::ts::{
-    Packet,
+    Packet, Synchronizer,
     demux::{Demuxer, Event, Issue},
     pes::PesError,
 };
@@ -24,6 +24,13 @@ fn ts(pid: u8, cc: u8, start: bool, payload: &[u8]) -> [u8; 188] {
         0,
     ]);
     packet[188 - payload.len()..].copy_from_slice(payload);
+    packet
+}
+
+// The common case inside a video PES has no adaptation field.
+fn video_continuation(cc: u8, byte: u8) -> [u8; 188] {
+    let mut packet = [byte; 188];
+    packet[..4].copy_from_slice(&[0x47, 0, 101, 0x10 | cc]);
     packet
 }
 
@@ -76,13 +83,15 @@ fn pes(id: u8, data: &[u8]) -> Vec<u8> {
         0xc0 => &[0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21],
         _ => unreachable!(),
     };
-    let mut bytes = vec![0, 0, 1, id, 0, (header.len() + data.len()) as u8];
+    let length = u16::try_from(header.len() + data.len()).unwrap();
+    let mut bytes = vec![0, 0, 1, id];
+    bytes.extend(length.to_be_bytes());
     bytes.extend(header);
     bytes.extend(data);
     bytes
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Output {
     tracks: BTreeMap<u16, Vec<u8>>,
     starts: Vec<(u16, Option<i64>, Option<i64>)>,
@@ -93,11 +102,13 @@ struct Output {
     reasons: Vec<Issue>,
     jumps: Vec<u16>,
     clocks: Vec<i64>,
+    skipped: Vec<(u64, u64)>,
 }
 
 impl Output {
     fn record(&mut self, event: Event<'_>) {
         match event {
+            Event::Skipped { offset, len } => self.skipped.push((offset, len)),
             Event::PesStart { pid, pts, dts, .. } => self.starts.push((pid, pts, dts)),
             Event::Data { pid, bytes } => self.tracks.entry(pid).or_default().extend(bytes),
             Event::PesEnd { pid } => self.ends.push(pid),
@@ -172,6 +183,178 @@ fn selects_each_program_and_emits_only_its_audio_and_video() {
             (202, Some(90_000), None),
         ]
     );
+}
+
+#[test]
+fn bounded_continuations_end_immediately_at_or_inside_a_full_packet() {
+    let mut body = vec![b'B'; 1 + 184 + 184];
+    body[0] = b'A';
+    body[185..].fill(b'C');
+    for len in [body.len(), body.len() - 1] {
+        let (mut d, mut out) = first_program();
+        let video = pes(0xe0, &body[..len]);
+        let header_len = video.len() - len;
+        // Split the PTS field, then complete the header with one data byte.
+        out.send(&mut d, ts(101, 13, true, &video[..11]));
+        out.send(&mut d, ts(101, 14, false, &video[11..=header_len]));
+        let middle = video_continuation(15, b'B');
+        out.send(&mut d, middle);
+        out.send(&mut d, middle);
+        assert_eq!(out.starts, [(101, Some(90_000), Some(86_400))]);
+        assert_eq!(out.duplicates, [101]);
+        assert_eq!(out.tracks[&101], &body[..185]);
+        assert!(out.ends.is_empty());
+
+        out.send(&mut d, video_continuation(0, b'C'));
+        assert_eq!(out.ends, [101]);
+        out.send(&mut d, video_continuation(1, b'D'));
+        d.finish(|e| out.record(e));
+        assert_eq!(out.tracks[&101], &body[..len]);
+        assert_eq!(out.ends, [101]);
+        assert!(out.aborted.is_empty());
+        assert!(out.reasons.is_empty());
+    }
+}
+
+#[test]
+fn changed_continuation_with_repeated_counter_aborts_until_next_start() {
+    let (mut d, mut out) = first_program();
+    let mut video = pes(0xe0, b"start");
+    video[4..6].fill(0);
+    out.send(&mut d, ts(101, 0, true, &video));
+    let mut middle = video_continuation(1, b'B');
+    out.send(&mut d, middle);
+    middle[187] ^= 1;
+    out.send(&mut d, middle);
+    out.send(&mut d, video_continuation(2, b'C'));
+    assert!(out.duplicates.is_empty());
+    assert_eq!(out.aborted, [101]);
+    assert_eq!(
+        out.reasons,
+        [Issue::Continuity {
+            expected: 2,
+            received: 1
+        }]
+    );
+    assert!(out.ends.is_empty());
+    out.send(&mut d, ts(101, 3, true, &pes(0xe0, b"new")));
+    assert_eq!(
+        out.tracks[&101],
+        [b"start".as_slice(), &[b'B'; 184], b"new"].concat()
+    );
+    assert_eq!(out.ends, [101]);
+}
+
+#[test]
+fn corrupt_or_scrambled_continuations_never_reach_the_consumer() {
+    let mut video = pes(0xe0, b"start");
+    video[4..6].fill(0);
+    for (flag_byte, flag, issue) in [
+        (1, 0x80, Issue::TransportError),
+        (3, 0x80, Issue::Scrambled(2)),
+    ] {
+        let (mut d, mut out) = first_program();
+        let mut bad = video_continuation(3, 3);
+        bad[flag_byte] |= flag;
+        let frames = [
+            ts(101, 0, true, &video),
+            video_continuation(1, 1),
+            video_continuation(2, 2),
+            bad,
+            video_continuation(4, 4),
+            ts(101, 5, true, &pes(0xe0, b"next")),
+        ];
+        d.push_packets(frames.iter().map(|p| Packet::parse(p).unwrap()), |e| {
+            out.record(e)
+        });
+        d.finish(|e| out.record(e));
+        assert_eq!(out.reasons, [issue]);
+        assert_eq!(out.aborted, [101]);
+        assert_eq!(out.ends, [101]);
+        assert_eq!(
+            out.tracks[&101],
+            [b"start".as_slice(), &[1; 184], &[2; 184], b"next"].concat()
+        );
+    }
+}
+
+#[test]
+fn blocks_match_single_packets_across_runs_losses_and_pmt_changes() {
+    let mut video = pes(0xe0, b"start");
+    video[4..6].fill(0);
+    let audio = pes(0xc0, b"audio");
+    let reordered = section(
+        2,
+        1,
+        1,
+        &[
+            0xe0, 101, 0xf0, 0, 3, 0xe0, 102, 0xf0, 0, 2, 0xe0, 101, 0xf0, 0,
+        ],
+    );
+    let frames = [
+        ts(101, 14, true, &video),
+        video_continuation(15, 1),
+        video_continuation(0, 2),
+        video_continuation(0, 2), // retransmission after wrap
+        ts(102, 0, true, &audio[..15]),
+        video_continuation(1, 3),
+        video_continuation(2, 4),
+        ts(32, 2, true, &reordered),
+        video_continuation(2, 4), // saved packet follows the track
+        ts(102, 1, false, &audio[15..]),
+        video_continuation(3, 5),
+        video_continuation(4, 6),
+        video_continuation(4, 7), // different data at the same CC
+        ts(101, 5, true, &video),
+        video_continuation(6, 8),
+        video_continuation(7, 9),
+        video_continuation(9, 10), // missing CC 8
+        ts(101, 10, true, &video),
+        video_continuation(11, 11),
+        video_continuation(12, 12),
+        ts(32, 3, true, &pmt(1, 2, 103, 102)),
+        video_continuation(13, 13), // removed PID
+        ts(103, 0, true, &video),   // drained only at EOF
+    ];
+    let (mut d, mut expected) = first_program();
+    for frame in &frames {
+        expected.send(&mut d, *frame);
+    }
+    d.finish(|e| expected.record(e));
+    assert_eq!(expected.duplicates, [101, 101]);
+    assert_eq!(expected.issues, [101, 101]);
+    assert_eq!(expected.aborted, [101, 101, 101]);
+    assert_eq!(expected.ends, [102, 103]);
+    assert_eq!(expected.tracks[&101].len(), 3 * b"start".len() + 10 * 184);
+    assert_eq!(expected.tracks[&102], b"audio");
+    assert_eq!(expected.tracks[&103], b"start");
+
+    let packets = frames.each_ref().map(|frame| Packet::parse(frame).unwrap());
+    for split in 0..=packets.len() {
+        let (mut d, mut out) = first_program();
+        for block in [&packets[..split], &packets[split..]] {
+            d.push_packets(block.iter().copied(), |e| out.record(e));
+        }
+        d.finish(|e| out.record(e));
+        assert_eq!(out, expected, "packet split {split}");
+    }
+
+    // Lose framing between a packet and its retransmission, then truncate EOF.
+    let mut input = frames[..3].as_flattened().to_vec();
+    input.push(0xaa);
+    input.extend_from_slice(frames[3..].as_flattened());
+    expected.skipped = vec![(3 * 188, 1), (input.len() as u64, 2)];
+    input.extend([0x47, 0]);
+    for size in [1, 187, 188, 377, 1316, input.len()] {
+        let (mut d, mut out) = first_program();
+        let mut sync = Synchronizer::new();
+        for chunk in input.chunks(size) {
+            d.feed(&mut sync, chunk, |e| out.record(e));
+        }
+        d.finish_stream(&mut sync, |e| out.record(e));
+        assert_eq!(out, expected, "byte chunk {size}");
+        d.finish_stream(&mut sync, |_| panic!("duplicate EOF"));
+    }
 }
 
 #[test]
@@ -405,6 +588,9 @@ fn mutations_keep_track_and_packet_lifetimes_consistent() {
         ts(101, 0, true, &data[..7]),
         ts(102, 0, true, &pes(0xc0, b"frame")),
         ts(101, 1, false, &data[7..]),
+        video_continuation(2, 0x11),
+        video_continuation(3, 0x22),
+        video_continuation(4, 0x33),
         ts(32, 1, true, &pmt(1, 1, 103, 102)),
         ts(103, 0, true, &data),
         ts(0, 1, true, &pat(1, 34)),
@@ -452,8 +638,8 @@ fn mutations_keep_track_and_packet_lifetimes_consistent() {
             }
             _ => {}
         };
-        for frame in &input {
-            demux.push(Packet::parse(frame).unwrap(), &mut emit);
+        for block in input.chunks(1 + seed as usize % input.len()) {
+            demux.push_packets(block.iter().map(|f| Packet::parse(f).unwrap()), &mut emit);
         }
         demux.finish(emit);
         assert!(active.is_empty(), "seed {seed}");

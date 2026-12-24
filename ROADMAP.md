@@ -19,6 +19,7 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M1 · umgesetzt | TS-Pakete in einem beliebig aufgeteilten Datenstrom finden und prüfen | M0 |
 | M2 · umgesetzt | Programme auswählen und Elementarströme mit Zeitstempeln ausgeben | M1 |
 | M3 · umgesetzt | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
+| M3.1 · umgesetzt | TS-Paketfolgen gemeinsam verarbeiten und den Durchsatz des Demuxers messen | M3 |
 | M4 · als Nächstes | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
 | M5 | Video decodieren und in GStreamer anzeigen | M4 |
 | M6 | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
@@ -123,6 +124,25 @@ mit dem parallel aufgezeichneten Strom. Die [GstHarness-Tests](gstreamer/tests/s
 prüfen unter anderem beide Spuren, unverbundene Ausgänge, Programmwechsel,
 Flush, Neustart, Zeitversatz ohne PCR und den Wiederanlauf nach einem zu
 großen PES. Die Plugin-Tests liefen unter Linux mit GStreamer 1.28.2.
+
+### M3.1 · Durchsatz und Duplikaterkennung
+
+Der Demuxer nimmt mit `push_packets` bereits ausgerichtete Pakete entgegen.
+`feed` und `finish_stream` verbinden ihn mit dem Synchronisierer. Das Plugin
+und das Kommandozeilenbeispiel nutzen diese Schnittstelle. Reguläre
+Fortsetzungen desselben PES verwenden die gewählte Spur weiter. Für die
+Duplikatprüfung reicht am Ende jeder solchen Folge eine Kopie. Bei
+Zählersprüngen, Adaptionsfeldern, neuen Headern und PES-Enden greift
+die vollständige Prüfung.
+
+**Abnahme für M3.1**
+
+Die [Demuxer-Tests](tests/demux.rs) vergleichen Einzelpakete, Paketblöcke
+und beliebig geteilte Eingaben bis zum Dateiende. Sie prüfen insbesondere
+Duplikate an Blockgrenzen, ungültige Pakete, PMT-Wechsel und Paketverluste.
+Der [Messbericht](benchmarks/README.md) vergleicht M3, M3.1,
+`mpeg2ts-reader` und `tsdemux`. Die Rust-Bibliothek bleibt eigenständig.
+Vor allgemeinen Leistungsaussagen sind weitere Live- und Mehrprogrammtests nötig.
 
 ### M4 · Videoparser
 

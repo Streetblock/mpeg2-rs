@@ -2,7 +2,7 @@
 //! Usage: demux [program [pid]] < input.ts
 
 use mpeg2::ts::{
-    SyncEvent, Synchronizer,
+    Synchronizer,
     demux::{Demuxer, Event},
 };
 use std::io::{self, BufWriter, Read, Write};
@@ -35,11 +35,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => return Err(error.into()),
         };
         let mut status = Ok(());
-        let mut handle = |event: Event<'_>| {
+        let handle = |event: Event<'_>| {
             if status.is_err() {
                 return;
             }
             status = match event {
+                Event::Skipped { offset, len } => {
+                    eprintln!("Skipped {len} bytes at {offset}");
+                    Ok(())
+                }
                 Event::Issue { pid, reason } => {
                     eprintln!("PID {pid}: {reason:?}");
                     Ok(())
@@ -67,17 +71,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => Ok(()),
             };
         };
-        let process = |event: SyncEvent<'_>| match event {
-            SyncEvent::Packet { packet, .. } => demux.push(packet, &mut handle),
-            SyncEvent::Skipped { offset, len } => eprintln!("Skipped {len} bytes at {offset}"),
-        };
         if n == 0 {
-            sync.finish(process);
-            demux.finish(handle);
+            demux.finish_stream(&mut sync, handle);
             status?;
             break;
         }
-        sync.feed(&buf[..n], process);
+        demux.feed(&mut sync, &buf[..n], handle);
         status?;
     }
     out.flush()?;
