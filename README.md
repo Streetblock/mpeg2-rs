@@ -3,7 +3,8 @@
 `mpeg2` is a `no_std` Rust library for MPEG-2 transport streams. Read a
 single frame with `Packet` or recover packet boundaries in a byte stream
 with `Synchronizer`. Enable `alloc` to select a program and extract its
-elementary streams with `Demuxer`. This project is independent of the MPEG group.
+elementary streams with `Demuxer`. The workspace also provides a
+[GStreamer plugin](#gstreamer-plugin). This project is independent of the MPEG group.
 
 | Input frame | Returned bytes |
 | --- | --- |
@@ -101,6 +102,61 @@ For a single known PES PID, `ts::pes::PesAssembler` needs no heap. It buffers
 at most 264 header bytes. A caller using it directly handles continuity,
 scrambling and extraction of the TS payload.
 
+## GStreamer plugin
+
+The separate `gst-plugin-mpeg2rs` package builds the `mpeg2rs` plugin. Its
+`rsmpeg2tsdemux` element uses the Rust synchronizer and demuxer. It has rank
+NONE, so applications can select it explicitly without changing playback in
+other pipelines. The default workspace member is the standalone library.
+
+From a source checkout on Linux, install pkg-config and the development
+files for GStreamer 1.20 or newer, including GLib. For example, on Ubuntu
+the development packages include `libgstreamer1.0-dev` and `libglib2.0-dev`.
+Use the [Rust bindings setup guide](https://docs.rs/gstreamer/0.25.4/gstreamer/#installation)
+for other platforms. The following example decodes a recording with an
+MPEG-2 video track using the installed parser and libav decoder.
+
+```sh
+cargo build --locked -p gst-plugin-mpeg2rs --release
+export GST_PLUGIN_PATH_1_0="$PWD/target/release${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}"
+gst-inspect-1.0 rsmpeg2tsdemux
+gst-launch-1.0 filesrc location=recording.ts ! rsmpeg2tsdemux ! \
+  mpegvideoparse ! avdec_mpeg2video ! fakesink
+```
+
+- Set `program-number=2` to follow program 2. The default `-1` follows the
+  first PAT entry. A new selection takes effect on the next input buffer
+  and waits for a valid PMT. Handle `pad-added` and `pad-removed` for changes.
+  Link each branch through its own `queue` when consuming multiple tracks.
+- Dynamic pads use the PID in hexadecimal, e.g. `video_0041` and `audio_0042`.
+  Supported PMT types are MPEG-1/2/4 video, H.264, H.265, MPEG layer audio
+  and AAC in ADTS or LOAS. Private stream types are skipped. The adapter
+  assembles one buffer per complete PES. A PES need not contain a whole frame.
+  Pending payload is limited to 4 MiB per PES and 16 MiB across tracks.
+  On overflow the affected PES is discarded and the next buffer is marked
+  discontinuous.
+- PTS and DTS use the same timeline relative to the first PCR. If timestamps
+  arrive before a PCR, the first DTS or PTS anchors the timeline. For multiple
+  tracks the fallback reserves one second for earlier timestamps. Negative
+  times clamp to zero. A multi-track segment starts at zero to avoid clipping
+  earlier audio, so initial running time can differ from `tsdemux`.
+- Live push input and sequential files are supported. On byte-rewindable
+  sources, a flushing, open-ended TIME seek at rate 1 replays from byte zero
+  and uses a TIME segment for decoder preroll and clipping. Seeking is linear
+  in the distance from the beginning. There is no keyframe index.
+
+Run the GstHarness tests and the optional external pipeline comparisons
+from the checkout. The latter require the tools, `videotestsrc`, `mpeg2enc`,
+`mpegvideoparse`, `mpegtsmux`, `tsdemux`, `avdec_mpeg2video` and `multifilesink`.
+Build and test with the same Cargo profile.
+
+```sh
+cargo build --locked -p gst-plugin-mpeg2rs
+cargo test --locked --workspace --all-features
+cargo test --locked -p gst-plugin-mpeg2rs --test reference -- --ignored
+cargo deny --workspace --locked check licenses
+```
+
 ## Architecture
 
 The default build uses only `core`. The optional demuxer uses `alloc` for
@@ -172,6 +228,16 @@ with one video stream. The initial local median was 18.7 ns per packet.
 Peak process RSS was about 8 MiB including the synthetic input. The consumer
 counts payload bytes. This benchmark excludes synchronization and decoding.
 
+The first plugin baseline used a 60-second MPEG-2 video TS (46,455,552 bytes,
+352 × 288, 25 fps, 6 Mbit/s target, synthetic snow). On the same Linux CPU
+with GStreamer 1.28.2, a release build processed about 946 MiB/s with
+11.5 MiB peak process RSS. The installed `tsdemux` reached 1,073 MiB/s and
+11.7 MiB on the same input. Both emitted the same 45,066,722 bytes. These
+are local medians of nine warm-cache runs pinned to one CPU with
+`filesrc blocksize=16384` and `fakesink sync=false`, including process
+startup and excluding decoding. The adapter copies fragments into a PES
+buffer and transfers ownership of that storage to GStreamer.
+
 ## Scope
 
 The [development roadmap](ROADMAP.md) (in German) starts with a transport
@@ -179,11 +245,14 @@ demuxer for GStreamer. It covers MPEG-2 video parsing, decoding and encoding
 (H.262), transport stream multiplexing and later MP4 interoperability.
 The library currently extracts a selected program's PES payloads. Some
 section-based stream types are passed through as raw TS payloads. Scrambled
-payloads are reported and discarded. There is no media decoder or GStreamer
-plugin yet.
+payloads are reported and discarded. Video parsing and decoding still use
+external elements.
 
 ## License
 
 Choose either the [MIT License](LICENSE-MIT) or the
-[Apache License, Version 2.0](LICENSE-APACHE). Dependencies retain their own
-licenses.
+[Apache License, Version 2.0](LICENSE-APACHE). GStreamer metadata advertises
+the MIT option as `MIT/X11`. The plugin links to the system GStreamer and
+GLib libraries. Those libraries, their plugins and the bindings retain
+their own licenses. The Rust bindings provide the safe plugin API, and
+`gstreamer-check` is used only in tests.

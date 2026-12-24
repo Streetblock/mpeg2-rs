@@ -1,10 +1,9 @@
 # Roadmap für mpeg2-rs
 
-**Stand 24. Dezember 2026.** Unser erstes sichtbares Ergebnis ist eine
-laufende GStreamer-Pipeline, in der unser Demuxer die Video- und Audiospuren
-einer Aufnahme trennt. Danach ersetzen wir den vorhandenen Videoparser und
-Decoder einzeln. Sobald die Bildrekonstruktion stimmt, nutzen wir sie auch
-im Encoder. Der TS-Muxer kann parallel entstehen.
+**Stand 24. Dezember 2026.** Unser eigener Demuxer trennt in GStreamer die
+Video- und Audiospuren einer Aufnahme. Als Nächstes ersetzen wir den
+Videoparser und danach den Decoder. Sobald die Bildrekonstruktion stimmt,
+nutzen wir sie auch im Encoder. Der TS-Muxer kann parallel entstehen.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
 (MP@ML) über MPEG-2 Transport Stream**. Es umfasst progressives und
@@ -19,8 +18,8 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M0 · vorhanden | Einzelnes Paket lesen und PID ermitteln | – |
 | M1 · umgesetzt | TS-Pakete in einem beliebig aufgeteilten Datenstrom finden und prüfen | M0 |
 | M2 · umgesetzt | Programme auswählen und Elementarströme mit Zeitstempeln ausgeben | M1 |
-| M3 · als Nächstes | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
-| M4 | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
+| M3 · umgesetzt | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
+| M4 · als Nächstes | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
 | M5 | Video decodieren und in GStreamer anzeigen | M4 |
 | M6 | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
 | M7 | Video- und Audiospuren in TS verpacken | M2 und M3, parallel zu M4–M6 |
@@ -98,18 +97,32 @@ zusätzlich MPEG-2-Videodaten und Präsentationszeiten gegen `tsdemux`.
 
 ### M3 · Erstes GStreamer-Plugin
 
-Ein separates Rust-Paket mit `std` bindet den Kern an GStreamer an. Der
-Demuxer startet als `GstElement` mit einem TS-Eingang und dynamischen
-Ausgängen. Zuerst lokale Dateien mit sequenzieller Wiedergabe unterstützen,
-danach Live-Eingaben, Programmwechsel und Suchen in geeigneten Dateien.
+Das separate Rust-Paket `gst-plugin-mpeg2rs` bindet den Kern über die
+GStreamer-Rust-Bindings an. Das Element `rsmpeg2tsdemux` hat einen TS-Eingang
+und dynamische Ausgänge für erkannte Audio- und Videospuren. Die
+[Bauanleitung](README.md#gstreamer-plugin) beschreibt Abhängigkeiten,
+Programmwahl, Puffergrenzen und die bisher unterstützten Streamtypen.
+
+- [x] Dateien und Live-Eingaben im Push-Modus verarbeiten. Bei EOS das letzte
+  PES abschließen. Beim Flush angefangene Pakete verwerfen.
+- [x] Programme während der Wiedergabe umschalten und auf PMT-Wechsel
+  reagieren. Das Ende einer Spur darf andere Spuren nicht abschneiden.
+- [x] Bei zurückspulbaren Dateien vorwärts und rückwärts zu einer Zeit
+  springen. Für den ersten Stand lesen wir ab Byte null und lassen den
+  Decoder die Bilder vor dem Ziel verarbeiten. Ein Index für schnelle
+  Sprünge in langen Aufnahmen steht noch aus.
 
 **Abnahme für M3**
 
-`gst-inspect-1.0` findet das Plugin. Im [Referenzlauf](#referenzlauf)
-ersetzen wir ausschließlich [`tsdemux`](https://gstreamer.freedesktop.org/documentation/mpegtsdemux/tsdemux.html).
-Die 25 Bilder und ihre Präsentationszeiten bleiben erhalten. Ein zweiter Test
-prüft Audio und Video gleichzeitig, eine unverbundene Spur, dynamische
-Ausgänge, Flush und einen Neustart ohne Daten aus der vorigen Wiedergabe.
+Der [Pipeline-Test](gstreamer/tests/reference.rs) prüft den Pfad des Plugins
+mit `gst-inspect-1.0`. Im [Referenzlauf](#referenzlauf) ersetzen wir nur
+[`tsdemux`](https://gstreamer.freedesktop.org/documentation/mpegtsdemux/tsdemux.html).
+Alle 25 Bilder und ihre Präsentationszeiten stimmen überein. Zwei Zeitsprünge
+liefern die erwarteten Bilder. Der Live-Test vergleicht 50 decodierte Bilder
+mit dem parallel aufgezeichneten Strom. Die [GstHarness-Tests](gstreamer/tests/streams.rs)
+prüfen unter anderem beide Spuren, unverbundene Ausgänge, Programmwechsel,
+Flush, Neustart, Zeitversatz ohne PCR und den Wiederanlauf nach einem zu
+großen PES. Die Plugin-Tests liefen unter Linux mit GStreamer 1.28.2.
 
 ### M4 · Videoparser
 
@@ -262,17 +275,24 @@ gst-launch-1.0 -q videotestsrc num-buffers=25 pattern=ball ! \
   mpeg2enc format=3 b-per-refframe=2 ! mpegvideoparse ! \
   mpegtsmux ! filesink location="$work/clip.ts"
 cargo run --locked --quiet --example pids < "$work/clip.ts"
+cargo build --locked -p gst-plugin-mpeg2rs
+export GST_PLUGIN_PATH_1_0="$PWD/target/debug${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}"
+gst-inspect-1.0 rsmpeg2tsdemux
 gst-launch-1.0 -q filesrc location="$work/clip.ts" ! tsdemux ! \
   mpegvideoparse ! avdec_mpeg2video ! video/x-raw,format=I420 ! \
   filesink location="$work/ref.yuv"
 test "$(wc -c < "$work/ref.yuv")" -eq 3801600
+gst-launch-1.0 -q filesrc location="$work/clip.ts" ! rsmpeg2tsdemux ! \
+  mpegvideoparse ! avdec_mpeg2video ! video/x-raw,format=I420 ! \
+  filesink location="$work/rust.yuv"
+cmp "$work/ref.yuv" "$work/rust.yuv"
 ```
 
 Der lokale Referenzlauf mit GStreamer 1.28.2 lieferte 25 Bilder
 (2 I-, 8 P- und 15 B-Bilder). Die Größenprüfung erwartet 25 × 352 × 288 × 3/2
-Bytes für I420. Sie prüft ausschließlich die Gesamtlänge. Für spätere
-Vergleiche Bildreihenfolge und Pixel prüfen, denselben Clip verwenden
-und genau ein Element pro Test austauschen.
+Bytes für I420. `cmp` prüft die Pixel und die Reihenfolge. Der automatisierte
+Pipeline-Test prüft zusätzlich die Präsentationszeit jedes Bildes. Auch bei
+späteren Vergleichen nur ein Element pro Test austauschen.
 
 ## Normen und Vergleich
 

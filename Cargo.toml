@@ -1,3 +1,8 @@
+[workspace]
+members = ["gstreamer"]
+default-members = ["."]
+resolver = "3"
+
 [package]
 name = "mpeg2"
 version = "0.1.0"

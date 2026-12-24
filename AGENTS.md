@@ -56,5 +56,6 @@ cargo test --locked --workspace --all-features
   untersuche Regressionen. Dokumentiere bei neuen Pfaden den Ausgangswert.
   Für die Paketkennung siehe [PID-Benchmark](README.md#benchmark).
 - Prüfe bei Abhängigkeitsänderungen und vor Releases die Lizenzen automatisiert
-  mit `cargo deny --locked check licenses`. Prüfe außerdem die Hinweise für ausgelieferte
+  mit `cargo deny --workspace --locked check licenses`, damit das Plugin erfasst ist.
+  Prüfe außerdem die Hinweise für ausgelieferte
   Drittkomponenten. Kontrolliere das Paket vor Freigabe mit `cargo package`.
