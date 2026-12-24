@@ -17,8 +17,10 @@ use super::{DecodeError, Decoder, Frame, PictureInfo};
 /// ) -> Result<(), DecodeError> {
 ///     let mut decoder = DisplayDecoder::new();
 ///     for (unit, pts) in pictures {
-///         if let Some((pts, frame)) = decoder.push(unit, pts)? {
-///             display(pts, frame);
+///         match decoder.push(unit, pts) {
+///             Ok(Some((pts, frame))) => display(pts, frame),
+///             Ok(None) | Err(DecodeError::MissingReference) => continue,
+///             Err(error) => return Err(error),
 ///         }
 ///     }
 ///     if let Some((pts, frame)) = decoder.drain() {
@@ -73,7 +75,8 @@ impl<T> DisplayDecoder<T> {
         self.decoder.reset();
     }
 
-    /// Invalidate prediction after loss. Completed output remains drainable.
+    /// Invalidate prediction and partial refresh after loss. Completed
+    /// output remains drainable. See [`Decoder::discard_reference`].
     pub fn discard_reference(&mut self) {
         self.first_tag = None;
         self.decoder.discard_reference();
@@ -110,6 +113,9 @@ impl<T> DisplayDecoder<T> {
     /// The first field of a pair returns `None`. Its tag follows the woven
     /// frame and the second tag is dropped. A rejected input discards any
     /// unpaired field but never overwrites completed pending output.
+    /// While gradual MPEG-2 intra refresh is in progress, continue feeding
+    /// pictures after [`DecodeError::MissingReference`]. Only a complete
+    /// picture can acquire a presentation tag and become pending output.
     pub fn push(&mut self, data: &[u8], tag: T) -> Result<Option<(T, Frame<'_>)>, DecodeError> {
         // A new sequence or group can replace an abandoned first field.
         let first = self

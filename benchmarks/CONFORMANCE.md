@@ -1,6 +1,6 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5f. Die Abnahme ist offen.**
+**Stand 24. Dezember 2026, M5g. Die Abnahme ist offen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
 (`a5c1356`) scheiterten beide [eigenen MPEG-1-Proben](../tests/pictures/mpeg1.rs)
@@ -59,6 +59,12 @@ Wir haben die neuen I420-Ausgaben für 42 Ströme bytegenau gegen M5e
 und für LEP 11 gegen den damaligen Wiedergabeversuch geprüft. Wir haben
 MSSG für M5f nicht erneut ausgeführt. Die Tabelle zählt Pixelvergleiche.
 Bei LEP 11 bleibt der Profilverstoß bestehen.
+
+Im erneuten Vergleich M5f gegen M5g blieben bei allen 43 regulären
+Strömen die 1.475 I420-Ausgaben in Anzeigereihenfolge bytegleich. Die
+Wiedergabeoption war in beiden Läufen aktiv. Nur LEP 11 meldete weiterhin
+eine Profilverletzung. Die fünf zusätzlichen Grenzfälle sind in diesem
+Vergleich nicht enthalten.
 
 Unter M5d ließen sich 36 reguläre Ströme mit 1.185 Bildern und zwei
 Grenzfälle mit 130 Bildern decodieren. M5e decodiert alle sechs zusätzlichen
@@ -154,6 +160,33 @@ prüfen 0, 1, 3 und 128 Füllbytes sowie Bildreihenfolge und Zeitstempel.
 Fremde Restdaten und ein unvollständiges Startcode-Präfix im selben
 Puffer bleiben Fehler.
 
+## Schrittweise Intra-Aktualisierung
+
+Nach [H.262 §6.1.1.6](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=24)
+kann beim Einstieg auf einen Sequenzheader ein P-Bild folgen. Die Zeit
+bis zur vollständigen Rekonstruktion hängt von der Codierung ab.
+[Anhang D.13.3.2](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=183)
+beschreibt, wie Bewegung fehlende Bildinformation weitertragen kann.
+
+Bei unserem [32 × 16-Teststrom](../tests/pictures/refresh.rs) ersetzen
+zwei P-Bilder nacheinander die linke und rechte Bildhälfte. M5f meldete
+beim Einstieg ohne I-Bild zweimal `MissingReference`. M5g hält das erste
+Bild zurück und rekonstruiert das zweite vollständig. Nach einem
+Referenzverlust stimmten das wiederhergestellte Bild und das folgende
+Kopierbild bytegenau mit libav bei intaktem I-Vorlauf überein. Im
+[GStreamer-Test](../gstreamer/tests/decoder.rs) blieb der Zeitstempel des
+ersten vollständigen Bildes bei 80 ms. Bei einer erneuten Lücke beginnt
+die Aktualisierung von vorn.
+
+Die [Bewegungstests](../tests/prediction.rs) prüfen Halbpixelbewegung in
+beide Richtungen, übersprungene Makroblöcke und Restwerte. Die
+[Halbbildtests](../tests/interlaced.rs) prüfen beide Feldreihenfolgen,
+einzelne und gebündelte Halbbilder sowie 16×8-Prädiktion. Ein unabhängiger
+Vergleich der [Bitmasken](../src/video/decoder/refresh.rs) mit einer
+Berechnung pro Sample prüft auch Farbdifferenzwerte. Die
+[Mutationstests](../tests/refresh.rs) verglichen bei 250.000 veränderten
+Folgen jedes ausgegebene Bild mit einer Decodierung ohne Referenzverlust.
+
 ## Eigene Prüfungen
 
 - Bei zwei neu erzeugten MPEG-1-Strömen stimmen 120 Bildeinheiten
@@ -177,10 +210,6 @@ Puffer bleiben Fehler.
   der Signalisierung. Die tatsächliche VBV-Belegung und Dauerlast sind offen.
   Rohe Elementarströme liefern keine Transportzeitstempel. Dafür gibt es
   separate [GStreamer-Tests](../gstreamer/tests/reference.rs).
-- Bei einem eigenen 32 × 16-Test mit zwei P-Bildern, die nacheinander
-  jeweils eine Bildhälfte intra codieren, meldete der Decoder nach Einstieg
-  ohne vorheriges I-Bild zweimal `MissingReference`. Die Wiederaufnahme nach
-  schrittweiser Aktualisierung ist gesondert zu prüfen.
 
 ## Lokal wiederholen
 
@@ -190,6 +219,8 @@ Die externen GStreamer-Vergleiche erzeugen ihre Eingaben bei jedem Lauf neu.
 ```sh
 cargo test --locked --all-features --test mpml --test mpeg1
 cargo test --locked --all-features --test video --test bidirectional
+cargo test --locked --all-features --test refresh --test prediction --test interlaced
+cargo test --locked --all-features --test refresh -- --ignored
 cargo test --locked -p gst-plugin-mpeg2rs --test video_parse --test decoder
 cargo test --locked -p gst-plugin-mpeg2rs --test decoder -- --ignored
 cargo test --locked --all-features --test mpeg1_reference -- --ignored

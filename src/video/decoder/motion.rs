@@ -1,19 +1,34 @@
 //! Frame and field prediction, H.262 §§7.6.3.7–7.6.4 and 7.6.7.1.
 use super::{DecodeError, vectors::Part};
 
+// Sample offsets shared by pixel reconstruction and the intra-refresh
+// dependency map. A field uses a pitch of two frame rows.
+pub(super) struct Footprint {
+    pub from: usize,
+    pub to: usize,
+    pub pitch: usize,
+    pub hx: usize,
+    pub hy: usize,
+}
+
+impl Footprint {
+    #[inline]
+    fn end(&self, width: usize, lines: usize) -> usize {
+        self.from + (lines - 1 + self.hy) * self.pitch + width + self.hx
+    }
+}
+
 // The output and reference share the same macroblock grid. The reference
 // includes coded samples outside the display aperture, but never samples
 // outside the padded frame (§7.6.3.8). Check the entire filter footprint
 // once per component, including the extra row/column for half samples.
-pub(super) fn predict<const N: usize>(
-    dst: &mut [u8],
-    src: &[u8],
+#[inline]
+pub(super) fn frame_footprint<const N: usize>(
     columns: usize,
     column: usize,
     row: usize,
     [dx, dy]: [i32; 2],
-    average: bool,
-) -> Result<(), DecodeError> {
+) -> Result<Footprint, DecodeError> {
     let stride = columns * N;
     let x = column * N;
     let y = row * N;
@@ -26,10 +41,36 @@ pub(super) fn predict<const N: usize>(
     if sx < 0 || sy < 0 || sx as usize + N + hx > stride {
         return Err(DecodeError::InvalidPicture);
     }
-    let from = sy as usize * stride + sx as usize;
-    let end = from + (N - 1 + hy) * stride + N + hx;
-    let input = src.get(from..end).ok_or(DecodeError::InvalidPicture)?;
-    let output = &mut dst[y * stride + x..];
+    Ok(Footprint {
+        from: sy as usize * stride + sx as usize,
+        to: y * stride + x,
+        pitch: stride,
+        hx,
+        hy,
+    })
+}
+
+pub(super) fn predict<const N: usize>(
+    dst: &mut [u8],
+    src: &[u8],
+    columns: usize,
+    column: usize,
+    row: usize,
+    vector: [i32; 2],
+    average: bool,
+) -> Result<(), DecodeError> {
+    let area = frame_footprint::<N>(columns, column, row, vector)?;
+    let Footprint {
+        from,
+        to,
+        pitch: stride,
+        hx,
+        hy,
+    } = area;
+    let input = src
+        .get(from..area.end(N, N))
+        .ok_or(DecodeError::InvalidPicture)?;
+    let output = &mut dst[to..];
     // Select the operation per macroblock. Only a second prediction
     // needs to read the destination samples (§7.6.7.1).
     if average {
@@ -50,12 +91,8 @@ pub(super) struct FieldBlock {
 }
 
 impl FieldBlock {
-    pub(super) fn predict<const N: usize>(
-        &self,
-        dst: &mut [u8],
-        src: Option<&[u8]>,
-        part: &Part,
-    ) -> Result<(), DecodeError> {
+    #[inline]
+    pub(super) fn footprint<const N: usize>(&self, part: &Part) -> Result<Footprint, DecodeError> {
         let stride = self.columns * N;
         let pitch = 2 * stride;
         let x = self.column * N;
@@ -83,8 +120,32 @@ impl FieldBlock {
             return Err(DecodeError::InvalidPicture);
         }
         let from = sy as usize * pitch + usize::from(part.source) * stride + sx as usize;
-        let end = from + (lines - 1 + hy) * pitch + N + hx;
         let to = y * pitch + parity * stride + x;
+        Ok(Footprint {
+            from,
+            to,
+            pitch,
+            hx,
+            hy,
+        })
+    }
+
+    pub(super) fn predict<const N: usize>(
+        &self,
+        dst: &mut [u8],
+        src: Option<&[u8]>,
+        part: &Part,
+    ) -> Result<(), DecodeError> {
+        let area = self.footprint::<N>(part)?;
+        let Footprint {
+            from,
+            to,
+            pitch,
+            hx,
+            hy,
+        } = area;
+        let lines = N / 2;
+        let end = area.end(N, lines);
         if let Some(src) = src {
             let input = src.get(from..end).ok_or(DecodeError::InvalidPicture)?;
             let output = &mut dst[to..];

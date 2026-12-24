@@ -200,8 +200,10 @@ fn play<'a>(
 ) -> Result<(), DecodeError> {
     let mut decoder = DisplayDecoder::new();
     for (coded, pts) in input {
-        if let Some((pts, frame)) = decoder.push(coded, pts)? {
-            show(pts, frame);
+        match decoder.push(coded, pts) {
+            Ok(Some((pts, frame))) => show(pts, frame),
+            Ok(None) | Err(DecodeError::MissingReference) => continue,
+            Err(error) => return Err(error),
         }
     }
     if let Some((pts, frame)) = decoder.drain() {
@@ -238,6 +240,26 @@ prediction while retaining headers and completed output. Malformed
 headers require a new sequence header. No partial picture is returned.
 `IntraDecoder` processes matrix updates and returns `DecodeError::NotIntra`
 for both P- and B-pictures.
+
+### Gradual intra refresh
+
+After random access at an MPEG-2 sequence header, a P-picture may replace
+only part of the missing reference. `Decoder` and `DisplayDecoder` retain
+the known samples and report `MissingReference` until the picture is fully
+determined. Keep supplying pictures in coded order. Call `discard_reference()`
+once for each new loss. Calling it after every incomplete picture would
+erase the progress made by the preceding P-pictures.
+
+The [dependency maps](src/video/decoder/refresh.rs) follow motion vectors,
+including half-sample neighbours, skipped macroblocks and field prediction.
+An incomplete P-picture cannot supply a B-picture. For a P-field pair the
+first field can return `Ok(None)` and the second `MissingReference`.
+The decoder requires all coded samples, including macroblock padding, to
+be known before exposing a frame. There is no fixed recovery time.
+
+During recovery two existing picture buffers each carry up to 64,800
+extra bytes at 720 × 576. The buffers rotate and retain their capacity
+for reuse. The maps are absent from returned planes.
 
 ## GStreamer plugin
 
@@ -282,6 +304,8 @@ and accepts `parsed=true`. It associates each output with the original input
 frame and presentation timestamp. It reports one frame of latency, or zero
 for low-delay and D-only sequences. EOS releases the final picture. A flush discards
 pending output. After a discontinuity supply a fresh sequence header.
+Gaps and corrupted input invalidate prediction, including any partial
+refresh. A complete P-picture can resume output with its own timestamp.
 
 To play MPEG-2 with a reserved aspect code, set both properties before
 starting playback. Each defaults to `false` and can be set in NULL or READY.
@@ -368,8 +392,8 @@ comparison separately.
 ```sh
 cargo test --locked
 cargo test --locked --all-features
-MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra --test prediction --test bidirectional --test interlaced --test mpeg1
-cargo test --locked --features alloc --test gstreamer --test prediction_reference --test interlaced_reference --test mpeg1_reference -- --ignored
+MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra --test prediction --test bidirectional --test interlaced --test mpeg1 --test refresh
+cargo test --locked --features alloc --test gstreamer --test prediction_reference --test interlaced_reference --test mpeg1_reference --test refresh -- --ignored
 ```
 
 The last command requires `gst-launch-1.0`, `videotestsrc`, `interlace`, `mpeg2enc`,

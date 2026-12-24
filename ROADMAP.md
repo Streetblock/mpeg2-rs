@@ -4,7 +4,8 @@
 Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
 codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I-, P- und
 B-Bilder als Vollbilder oder Halbbildpaare und unterstützt MPEG-1 einschließlich
-reiner D-Bild-Sequenzen. Mit dem optionalen Wiedergabemodus von M5f laufen
+reiner D-Bild-Sequenzen. M5g ermöglicht den Wiedereinstieg über schrittweise
+Intra-Aktualisierung. Mit dem optionalen Wiedergabemodus von M5f laufen
 alle 43 regulären Prüfströme durch. Die [Abnahme für M5](benchmarks/CONFORMANCE.md)
 bleibt offen.
 Der Bitwriter für M6 erzeugt bereits die Header
@@ -195,6 +196,7 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5d · umgesetzt | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
 | 5e · umgesetzt | MPEG-1 I/P/B und D-Bild-Sequenzen im Kern und Plugin | Eigene Vektoren, GStreamer und lokale Referenzläufe vergleichen |
 | 5f · umgesetzt | Reservierte Seitenverhältnisse optional zulassen, Nullfüllung nach Sequenzende im Plugin behandeln | Alle 16 Codes, I/P/B-Ausgabe und beide Parserpfade prüfen |
+| 5g · umgesetzt | Schrittweise Intra-Aktualisierung nach Einstieg oder Referenzverlust | Nur vollständige Bilder freigeben, Bildwerte und Zeitstempel nach Wiederaufnahme prüfen |
 
 **M5a · I-Bilder**
 
@@ -319,12 +321,22 @@ bisherigen Ausgaben blieben bytegleich. Bei LEP 11 meldet der Prüfer
 weiterhin die Profilverletzung. Der GStreamer-Adapter erhält das letzte
 B-Bild auch mit Nullfüllung hinter dem Sequenzende.
 
+**M5g · Schrittweise Intra-Aktualisierung**
+
+Beim Einstieg ohne I-Bild und nach Referenzverlust verfolgt der Decoder
+für jedes MPEG-2-P-Bild, welche Samples noch von fehlenden Bilddaten
+abhängen. Die [Tests](tests/refresh.rs) vergleichen die erste vollständige
+Ausgabe mit einer ununterbrochenen Wiedergabe. Die [GStreamer-Tests](gstreamer/tests/decoder.rs)
+prüfen den Wiedereinstieg mit und ohne Ausgabeverzögerung sowie einen
+weiteren Verlust während der Aktualisierung.
+
 **Abnahme für M5**
 
-1. Den Einstieg bei schrittweiser Intra-Aktualisierung prüfen.
-2. Die anwendbaren Verfahren und Toleranzen je Testvektor sowie die IDCT-
+1. Die anwendbaren Verfahren und Toleranzen je Testvektor sowie die IDCT-
    und Puffernachweise abgleichen. Bildzahl, Reihenfolge, Y, Cb und Cr
    je Bild und die Zeitstempel der GStreamer-Ausgabe getrennt prüfen.
+2. Die positionsbezogenen Grenzen für `prediction_count` nach H.262 §7.6
+   getrennt von der tatsächlichen Verfügbarkeit der Referenzsamples prüfen.
 
 ### M6 · Encoder
 

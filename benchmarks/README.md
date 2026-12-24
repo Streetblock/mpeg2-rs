@@ -512,6 +512,29 @@ Speicherausrichtung der Startcodesuche die Messung. Wir haben deshalb
 Modi innerhalb der Streuung (−1,62 bis −0,16 %). Die Wiedergabeoption
 ließ sich im selben Programm ein- und ausschalten.
 
+### M5g mit schrittweiser Intra-Aktualisierung
+
+Im Vergleich zu M5f (`732e2ae`) veränderte sich der Durchsatz des
+`DisplayDecoder` bei kontinuierlicher Wiedergabe um −0,30 % für progressives
+MPEG-2, −0,80 % für MPEG-2 mit Zeilensprung und +1,11 % für MPEG-1.
+Die Mediane der zwölf paarweisen Änderungen lagen innerhalb der Streuung.
+Die Messung verwendete dieselben drei Eingaben und dieselbe Methodik wie
+der vorige Abschnitt. Die Bildprüfsummen und die Größen von `Decoder`
+(432 Byte) und `DisplayDecoder<()>` (496 Byte) blieben unverändert.
+
+Für den [32 × 16-Kontrollstrom](../tests/pictures/refresh.rs) benötigte
+ein Zyklus aus `discard_reference()`, zwei P-Bildern mit je einer neuen
+Bildhälfte und einem weiteren Kopierbild im Median 1,08 µs. Gemessen
+wurden zwölf Prozesse mit je sieben Durchläufen zu 25.000 Zyklen auf
+CPU 6 mit wiederverwendeten Puffern.
+
+Bei der Erholung belegt die [Maske](../src/video/decoder/refresh.rs)
+ein Bit pro Y-Sample und ein gemeinsames Bit pro Cb/Cr-Paar. Bei
+720 × 576 sind das 64.800 Byte je Maske. Zwei Masken sind gleichzeitig
+aktiv. Durch die Rotation können nach wiederholtem Referenzverlust alle
+drei Bildpuffer die zusätzliche Kapazität behalten. In der 720 × 576-Probe
+waren das zusammen 2.060.640 Byte Pufferkapazität.
+
 ### Frühere Vergleichsmessung mit Teststrom A (nur I-Bilder)
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen

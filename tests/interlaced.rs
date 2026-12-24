@@ -107,11 +107,79 @@ fn ip_can_only_predict_from_its_own_first_field() {
         ] {
             dec.push(&key(first)).unwrap();
             assert!(dec.push(&unit(2, second, &[bad])).is_err());
-            assert_eq!(dec.push(&last).unwrap_err(), DecodeError::MissingReference);
+            // After the bad pair this could be the first field of a new
+            // P/P pair. Neither field may borrow the abandoned I-field.
+            assert!(dec.push(&last).unwrap().is_none());
+            assert_eq!(
+                dec.push(&unit(2, first, &[copy])).unwrap_err(),
+                DecodeError::MissingReference
+            );
             dec.push(&key(first)).unwrap();
             dec.decode(&last).unwrap();
         }
     }
+}
+
+#[test]
+fn gradual_refresh_uses_the_selected_parity_in_separate_and_bundled_fields() {
+    for (first, same, other) in [(1, TOP, BOTTOM), (2, BOTTOM, TOP)] {
+        let a = [seq(32), unit(2, first, &["1 00011", DC, same])].concat();
+        let b = unit(2, 3 - first, &[same, "1 00011", FLAT]);
+        for bundled in [false, true] {
+            let mut d = Decoder::new();
+            let result = if bundled {
+                d.push(&[&a[..], &b].concat())
+            } else {
+                assert!(d.push(&a).unwrap().is_none());
+                d.push(&b)
+            };
+            // Only the second field is complete. Predicting from the
+            // original first field still cannot provide its right half.
+            assert_eq!(result.unwrap_err(), DecodeError::MissingReference);
+            assert!(d.push(&unit(2, first, &[same, same])).unwrap().is_none());
+            assert_eq!(
+                d.push(&unit(2, 3 - first, &[other, other])).unwrap_err(),
+                DecodeError::MissingReference
+            );
+            let top = unit(2, first, &[other, other]);
+            let bottom = unit(2, 3 - first, &[same, same]);
+            let frame = if bundled {
+                d.decode(&[top, bottom].concat()).unwrap()
+            } else {
+                assert!(d.push(&top).unwrap().is_none());
+                d.decode(&bottom).unwrap()
+            };
+            assert_eq!(frame.picture.top_field_first, first == 1);
+            for (p, value) in [(frame.y, 129), (frame.cb, 130), (frame.cr, 125)] {
+                let half = p.width() / 2;
+                for row in p.rows() {
+                    assert!(row[..half].iter().all(|&x| x == value));
+                    assert!(row[half..].iter().all(|&x| x == 128));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn split_field_prediction_needs_both_halves_of_the_source() {
+    let mut d = Decoder::new();
+    let top = [seq(16), unit(2, 1, &[TOP])].concat();
+    assert!(d.push(&top).unwrap().is_none());
+    assert_eq!(
+        d.push(&unit(2, 2, &["1 00011", DC])).unwrap_err(),
+        DecodeError::MissingReference
+    );
+    // SPLIT reads the unavailable top half and the known bottom half.
+    // A second field that references its new partner must inherit the gap.
+    assert!(d.push(&unit(2, 1, &[SPLIT])).unwrap().is_none());
+    assert_eq!(
+        d.push(&unit(2, 2, &[TOP])).unwrap_err(),
+        DecodeError::MissingReference
+    );
+    assert!(d.push(&unit(2, 1, &["1 00011", FLAT])).unwrap().is_none());
+    let recovered = d.decode(&unit(2, 2, &[TOP])).unwrap();
+    assert_eq!(recovered.y.data(), [128; 512]);
 }
 
 #[test]

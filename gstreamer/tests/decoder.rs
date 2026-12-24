@@ -1,8 +1,14 @@
-//! Hand-built H.262 single-macroblock pictures, independent of an encoder.
+//! Hand-built H.262 pictures, independent of an encoder.
 use gst::{Buffer, BufferFlags, ClockTime, Fraction, event};
 use gst_check::Harness;
 use gst_video::{VideoBufferFlags as Flags, prelude::*};
 use std::sync::Once;
+
+#[path = "../../tests/pictures/refresh.rs"]
+mod refresh;
+
+const DECODER_CAPS: &str =
+    "video/mpeg,mpegversion=2,systemstream=false,parsed=true,colorimetry=bt709";
 
 const PICTURE: &[u8] = &[
     0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8, 0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0x41, 0x80,
@@ -65,7 +71,7 @@ fn init() {
 fn decoder() -> Harness {
     init();
     let mut h = Harness::new("rsmpeg2videodec");
-    h.set_src_caps_str("video/mpeg,mpegversion=2,systemstream=false,parsed=true,colorimetry=bt709");
+    h.set_src_caps_str(DECODER_CAPS);
     h
 }
 
@@ -330,19 +336,141 @@ fn damaged_b_picture_does_not_replace_or_release_the_reference_early() {
 }
 
 #[test]
-fn upstream_damage_and_gaps_invalidate_prediction_until_an_intra_picture() {
+fn gradual_refresh_after_random_access_matches_continuous_playback() {
+    let mut continuous = decoder();
+    push(&mut continuous, &refresh::key(), 0);
+    push(&mut continuous, &refresh::left(1), 40);
+    pull(&mut continuous, 0);
+    push(&mut continuous, &refresh::right(2), 80);
+    pull(&mut continuous, 40);
+    assert!(continuous.push_event(event::Eos::new()));
+    let expected = pull(&mut continuous, 80);
+
+    let mut h = decoder();
+    let dec = instance(&h);
+    let first = [refresh::sequence(), refresh::left(1)].concat();
+    push_with_flags(&mut h, &first, 40, BufferFlags::DELTA_UNIT);
+    assert!(dec.frames().is_empty());
+    assert!(h.try_pull().is_none());
+    push_with_flags(&mut h, &refresh::right(2), 80, BufferFlags::DELTA_UNIT);
+    assert_eq!(dec.frames().len(), 1);
+    assert!(h.try_pull().is_none());
+    push_with_flags(&mut h, &refresh::copy(3), 120, BufferFlags::DELTA_UNIT);
+    for ms in [80, 120] {
+        if ms == 120 {
+            assert!(h.push_event(event::Eos::new()));
+        }
+        let frame = pull(&mut h, ms);
+        assert_eq!(
+            frame.map_readable().unwrap().as_slice(),
+            expected.map_readable().unwrap().as_slice()
+        );
+        assert!(h.try_pull().is_none());
+    }
+    assert!(dec.frames().is_empty());
+}
+
+#[test]
+fn gradual_refresh_in_low_delay_pipeline_outputs_only_the_first_complete_picture() {
+    init();
+    let mut h = Harness::new_parse("rsmpeg2videoparse ! rsmpeg2videodec");
+    h.set_src_caps_str("video/mpeg,mpegversion=2,systemstream=false,parsed=false");
+    let mut start = refresh::sequence();
+    start[21] |= 0x80; // low_delay
+    start.extend(refresh::left(0));
+    push(&mut h, &start, 1000);
+    let mut last = refresh::right(1);
+    last.extend([0, 0, 1, 0xb7]);
+    push(&mut h, &last, 1040);
+    // The sequence end completes the parser's second unit before EOS.
+    let output = pull(&mut h, 1040);
+    let data = output.map_readable().unwrap();
+    assert_eq!((data[0], data[16]), (129, 130));
+    assert!(h.push_event(event::Eos::new()));
+    assert!(h.try_pull().is_none());
+}
+
+fn signal_loss(h: &mut Harness, input: &[u8], ms: u64, flags: Option<BufferFlags>) {
+    if let Some(flags) = flags {
+        push_with_flags(h, input, ms, flags);
+    } else {
+        assert!(h.push_event(event::Gap::new(
+            ClockTime::from_mseconds(ms),
+            ClockTime::from_mseconds(40),
+        )));
+    }
+}
+
+#[test]
+fn gradual_refresh_after_loss_never_combines_halves_across_a_second_gap() {
+    for flags in [Some(BufferFlags::CORRUPTED), Some(BufferFlags::GAP), None] {
+        let mut h = decoder();
+        let dec = instance(&h);
+        push(&mut h, &refresh::key(), 0);
+        signal_loss(&mut h, &refresh::copy(1), 40, flags);
+        pull(&mut h, 0);
+        push(&mut h, &refresh::left(2), 80);
+        assert!(h.try_pull().is_none());
+        assert!(dec.frames().is_empty());
+        signal_loss(&mut h, &refresh::copy(3), 120, flags);
+        push(&mut h, &refresh::right(4), 160);
+        assert!(h.try_pull().is_none());
+        assert!(dec.frames().is_empty());
+        push(&mut h, &refresh::left(5), 200);
+        assert!(h.push_event(event::Eos::new()));
+        let frame = pull(&mut h, 200);
+        let data = frame.map_readable().unwrap();
+        assert_eq!((data[0], data[16]), (129, 130));
+        assert!(dec.frames().is_empty());
+        assert!(h.try_pull().is_none());
+    }
+}
+
+#[test]
+fn gradual_refresh_starts_over_on_flush_stream_change_or_discontinuity() {
+    for reset in ["flush", "stream", "discont"] {
+        let mut h = decoder();
+        let dec = instance(&h);
+        push(
+            &mut h,
+            &[refresh::sequence(), refresh::left(1)].concat(),
+            40,
+        );
+        let next = [refresh::sequence(), refresh::right(2)].concat();
+        match reset {
+            "flush" => {
+                assert!(h.push_event(event::FlushStart::new()));
+                assert!(h.push_event(event::FlushStop::new(true)));
+                assert!(h.push_event(event::Segment::new(
+                    &gst::FormattedSegment::<ClockTime>::new()
+                )));
+                push(&mut h, &next, 80);
+            }
+            "stream" => {
+                assert!(h.push_event(event::StreamStart::new("new-refresh")));
+                h.set_src_caps_str(DECODER_CAPS);
+                push(&mut h, &next, 80);
+            }
+            "discont" => push_with_flags(&mut h, &next, 80, BufferFlags::DISCONT),
+            _ => unreachable!(),
+        }
+        assert!(dec.frames().is_empty(), "{reset}");
+        assert!(h.try_pull().is_none(), "{reset}");
+        push(&mut h, &refresh::left(3), 120);
+        assert!(h.push_event(event::Eos::new()));
+        pull(&mut h, 120);
+        assert!(dec.frames().is_empty(), "{reset}");
+        assert!(h.try_pull().is_none(), "{reset}");
+    }
+}
+
+#[test]
+fn upstream_damage_and_gaps_invalidate_unrefreshed_prediction() {
     for flags in [Some(BufferFlags::CORRUPTED), Some(BufferFlags::GAP), None] {
         let mut h = decoder();
         push(&mut h, &intra(16), 0);
         assert!(h.try_pull().is_none());
-        if let Some(flags) = flags {
-            push_with_flags(&mut h, PREDICTED, 40, flags);
-        } else {
-            assert!(h.push_event(event::Gap::new(
-                ClockTime::from_mseconds(40),
-                ClockTime::from_mseconds(40),
-            )));
-        }
+        signal_loss(&mut h, PREDICTED, 40, flags);
         pull(&mut h, 0);
         push(&mut h, PREDICTED, 80);
         assert!(h.try_pull().is_none());

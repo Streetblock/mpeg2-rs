@@ -24,6 +24,58 @@ fn three() -> Vec<u8> {
 }
 
 #[test]
+fn refresh_follows_half_pel_dependencies_across_macroblock_boundaries() {
+    let mut d = Decoder::new();
+    let mut complete = Decoder::new();
+    complete.decode(&three()).unwrap();
+    // Start with just the middle column missing. One half-pel shift
+    // spreads the gap to the last sample of column 0. Shift it back to
+    // the first sample of column 1, then move past that sample entirely.
+    let intra = "1 00011";
+    let units = [
+        [sequence(48, 16), predicted(&[intra, DC, COPY, intra, DC])].concat(),
+        predicted(&["1 001 010 1", intra, DC, intra, DC]),
+        predicted(&[intra, DC, "1 001 011 1", intra, DC]),
+        predicted(&[intra, DC, "1 001 0010 1", intra, DC]),
+    ];
+    for (i, unit) in units.iter().enumerate() {
+        let reference = complete.decode(unit).unwrap();
+        let result = d.decode(unit);
+        if i < 3 {
+            assert_eq!(result.unwrap_err(), DecodeError::MissingReference);
+        } else {
+            let frame = result.unwrap();
+            assert_eq!(frame.y.data(), reference.y.data());
+            assert_eq!(frame.cb.data(), reference.cb.data());
+            assert_eq!(frame.cr.data(), reference.cr.data());
+        }
+    }
+}
+
+#[test]
+fn skips_and_residuals_preserve_missing_samples_until_they_are_replaced() {
+    let mut d = Decoder::new();
+    let intra = "1 00011";
+    let edges = predicted(&[intra, DC, "011 00011", FLAT]);
+    let start = [sequence(48, 16), edges.clone()].concat();
+    // A skip predicts from the same position, even on the first picture.
+    for p in [start, edges.clone(), predicted(&[COPY, PLUS, COPY])] {
+        assert_eq!(d.decode(&p).unwrap_err(), DecodeError::MissingReference);
+    }
+    let middle = predicted(&[COPY, intra, DC, COPY]);
+    assert_eq!(d.decode(&middle).unwrap().y.data()[16], 129);
+    d.discard_reference();
+    assert_eq!(
+        d.decode(&middle).unwrap_err(),
+        DecodeError::MissingReference
+    );
+    let recovered = d.decode(&edges).unwrap();
+    assert_eq!(recovered.y.data()[16], 129);
+    assert_eq!(recovered.cb.data()[8], 130);
+    assert_eq!(recovered.cr.data()[8], 125);
+}
+
+#[test]
 fn signed_half_pels_and_skipped_macroblocks_reset_motion() {
     let mut dec = Decoder::new();
     for (last, y, cb, cr) in [

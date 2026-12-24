@@ -6,6 +6,7 @@ use core::fmt;
 mod display;
 pub use display::DisplayDecoder;
 mod motion;
+mod refresh;
 mod transform;
 mod vectors;
 mod vlc;
@@ -17,7 +18,8 @@ use vectors::{Prediction, Predictors};
 pub enum DecodeError {
     /// P- or B-picture passed to the intra-only decoder.
     NotIntra,
-    /// Inter prediction needs a complete, compatible reference frame.
+    /// Some samples still depend on a missing reference. Keep feeding pictures
+    /// in coded order so that gradual MPEG-2 intra refresh can finish.
     MissingReference,
     /// A valid first field was retained. Supply its partner to finish the frame.
     NeedSecondField,
@@ -172,6 +174,8 @@ impl IntraDecoder {
 /// playback use [`DisplayDecoder`] instead. Two reference buffers rotate on
 /// successful I/P pictures. B-pictures use a separate buffer on demand.
 /// Paired fields share a buffer and are returned as one interleaved frame.
+/// After loss, MPEG-2 P-pictures can gradually rebuild a reference. Continue
+/// after [`DecodeError::MissingReference`] without resetting the decoder.
 ///
 /// ```
 /// use mpeg2::video::{DecodeError, Decoder, Parser, Step};
@@ -200,6 +204,9 @@ pub struct Decoder {
     previous: Vec<u8>,
     b_pixels: Vec<u8>,
     reference: Option<Sequence>,
+    // During recovery the partial anchor lives in b_pixels. The latest
+    // complete picture may still be waiting for presentation.
+    partial: bool,
     have_previous: bool,
     first_field: Option<FirstField>,
 }
@@ -234,10 +241,12 @@ impl Decoder {
         self.discard_reference();
     }
 
-    /// Invalidate prediction after a lost reference, retaining valid headers.
-    /// An independent picture is needed before inter prediction can resume.
+    /// Invalidate complete and partially refreshed references after a loss,
+    /// retaining valid headers. Call once per loss, not on each picture that
+    /// returns [`DecodeError::MissingReference`].
     pub fn discard_reference(&mut self) {
         self.reference = None;
+        self.partial = false;
         self.have_previous = false;
         self.first_field = None;
     }
@@ -344,9 +353,11 @@ impl Decoder {
             }
             first = None;
         }
-        let have_latest = first
-            .as_ref()
-            .map_or_else(|| self.reference == Some(seq), |f| f.have_latest);
+        let resume = self.partial && self.reference == Some(seq);
+        let have_latest = first.as_ref().map_or_else(
+            || !self.partial && self.reference == Some(seq),
+            |f| f.have_latest,
+        );
         let allow_previous = first.as_ref().map_or_else(
             || have_latest && !unit.gop.is_some_and(|g| g.closed || g.broken_link),
             |f| f.allow_previous,
@@ -406,6 +417,23 @@ impl Decoder {
         // anchor into the *older* slot. Rotate only on success, so pending
         // display of the newest picture survives errors and format changes.
         let luma = columns * rows * 256;
+        let bytes = luma + luma / 2;
+        // H.262 §§6.1.1.6–7. A P-picture can be the first picture after
+        // random access. Use the B scratch slot only while B prediction is
+        // impossible. Each scratch image then carries its own dependency map.
+        let ip_pair = first.as_ref().is_some_and(|f| f.picture.coding_type == 1);
+        let recovering = unit.mpeg1.is_none() && pic.coding_type == 2 && !have_latest && !ip_pair;
+        let storage = if recovering {
+            bytes + refresh::map_size(luma)
+        } else {
+            bytes
+        };
+        if recovering && first.is_none() && !resume {
+            resize(&mut self.b_pixels, storage)?;
+            self.b_pixels[..bytes].fill(0);
+            self.b_pixels[bytes..].fill(0xff);
+        }
+        let mut source_map = None;
         let (target, references) = if intra_only {
             (&mut self.latest, [None, None])
         } else if is_b {
@@ -419,30 +447,36 @@ impl Decoder {
                     Some(planes(&self.latest)),
                 ],
             )
+        } else if recovering {
+            let (pixels, map) = self.b_pixels.split_at(bytes);
+            source_map = Some(map);
+            (&mut self.previous, [Some(planes(pixels)), None])
         } else {
             (
                 &mut self.previous,
                 [
                     // In an I/P pair only the first field of this same
                     // frame may be referenced, including in an open GOP.
-                    (pic.coding_type == 2
-                        && have_latest
-                        && !first.as_ref().is_some_and(|f| f.picture.coding_type == 1))
-                    .then(|| planes(&self.latest)),
+                    (pic.coding_type == 2 && have_latest && !ip_pair).then(|| planes(&self.latest)),
                     None,
                 ],
             )
         };
-        let bytes = luma + luma / 2;
-        target
-            .try_reserve_exact(bytes.saturating_sub(target.len()))
-            .map_err(|_| DecodeError::Allocation)?;
-        target.resize(bytes, 0);
-        let (y, chroma) = target.split_at_mut(luma);
+        resize(target, storage)?;
+        let (pixels, damage) = target.split_at_mut(bytes);
+        let (y, chroma) = pixels.split_at_mut(luma);
         let (cb, cr) = chroma.split_at_mut(luma / 4);
         let mut surface = Surface {
             planes: [y, cb, cr],
             references,
+            refresh: source_map.map(|source| {
+                if first.is_none() {
+                    // Intra blocks have no dependencies. Inter prediction
+                    // adds missing samples, including those of skipped MBs.
+                    damage.fill(0);
+                }
+                refresh::Maps::new(source, damage, luma)
+            }),
             // A second P-field reads the opposite parity directly from
             // the completed first field. B-fields always use the anchors.
             use_first: first.is_some() && pic.coding_type == 2,
@@ -473,6 +507,17 @@ impl Decoder {
             return Ok(None);
         }
         if !intra_only && !is_b {
+            if recovering {
+                if damage.iter().any(|&b| b != 0) {
+                    if !ended {
+                        core::mem::swap(&mut self.b_pixels, &mut self.previous);
+                        self.partial = true;
+                        self.reference = Some(seq);
+                    }
+                    return Err(DecodeError::MissingReference);
+                }
+                self.previous.truncate(bytes);
+            }
             core::mem::swap(&mut self.latest, &mut self.previous);
             if !ended && pic.coding_type != 4 {
                 // In an open GOP, leading B-pictures can still need the
@@ -488,6 +533,14 @@ impl Decoder {
             picture: first.map_or(pic, |f| f.picture),
         }))
     }
+}
+
+fn resize(target: &mut Vec<u8>, bytes: usize) -> Result<(), DecodeError> {
+    target
+        .try_reserve_exact(bytes.saturating_sub(target.len()))
+        .map_err(|_| DecodeError::Allocation)?;
+    target.resize(bytes, 0);
+    Ok(())
 }
 
 // Storage layout for the 4:2:0 frames allocated above, including padding.
@@ -598,6 +651,7 @@ impl Matrices {
 struct Surface<'a> {
     planes: [&'a mut [u8]; 3],
     references: [Option<[&'a [u8]; 3]>; 2],
+    refresh: Option<refresh::Maps<'a>>,
     use_first: bool,
     matrices: &'a Matrices,
     columns: usize,
@@ -641,7 +695,17 @@ impl Surface<'_> {
                 }
                 Ok(())
             }
+        }?;
+        if let Some(maps) = &mut self.refresh {
+            let block = motion::FieldBlock {
+                columns: self.columns,
+                column,
+                row,
+                structure,
+            };
+            maps.predict(&block, self.use_first, prediction)?;
         }
+        Ok(())
     }
 
     fn predict_frame(
