@@ -32,7 +32,7 @@ fn verify(units: &[AccessUnit]) -> Verifier {
 }
 
 fn failed(units: &[AccessUnit]) -> Issue {
-    let mut check = Check::new(units[0]);
+    let mut check = Check::new(units[0], false);
     let mut offset = 0;
     for (au, &u) in units.iter().enumerate() {
         check.push(u, At { offset, au });
@@ -253,4 +253,33 @@ fn sub_tick_rate_excesses_can_accumulate_but_never_turn_into_a_pass() {
         u.sequence.progressive_sequence = false;
     }
     assert_eq!(verify(&ambiguous[..2]).rate.indeterminate, 1);
+}
+
+#[test]
+fn uncertain_later_delay_does_not_erase_a_measured_overflow() {
+    // At t0, marker 1 is already in the buffer, followed by 1/3600
+    // of the next 400 bytes. Marker 2 proves the overflow before the
+    // unreliable delay on AU 3 is encountered.
+    let units = [(2022, 0), (400, 1), (400, 2), (400, 3), (400, 5)].map(|(size, tr)| {
+        let mut u = picture(size, 3601);
+        u.sequence.low_delay = true;
+        u.sequence.bit_rate_value = 5000;
+        u.picture.temporal_reference = tr;
+        u
+    });
+    let issue = failed(&units);
+    assert_eq!((issue.at.au, issue.reason), (0, "buffer overflow"));
+}
+
+#[test]
+fn unknown_delay_still_allows_a_later_capacity_check() {
+    let mut units = [low(100, 0), low(2048, 2), low(100, 4)];
+    for u in &mut units {
+        u.picture.vbv_delay = 9000;
+    }
+    let issue = failed(&units);
+    assert_eq!(
+        (issue.at.au, issue.reason),
+        (1, "big picture requires a full buffer")
+    );
 }

@@ -328,13 +328,91 @@ Sequenz nur dann als bestanden, wenn alle zulässigen Anfangszeiten
 beide Bedingungen erfüllen. Scheitert jede Variante, können die
 Ursachen je nach Anfangszeit verschieden sein.
 
-Bei **MCP10 CCETT** (`mcp10ccett`) fehlen bei der Entnahme Bilddaten.
-Bei **NTR Skipped V3** (`ntr_skipped_v3`) übersteigt die berechnete
-Belegung die Kapazität. Eine zweite lokale Rechnung mit rationalen Zahlen
-und den vom Parser gelieferten Bildgrenzen und Headern bestätigt beide
-Befunde und die Verteilung der Prüfergebnisse. Sie prüft die Rechnung
-unabhängig, verwendet aber denselben Parser. Für die formale Einordnung
-bleiben die jeweiligen Testvorgaben und die Normfassung abzugleichen.
+### Nachprüfung der beiden Pufferverletzungen
+
+Ein zweiter lokaler Parser las die Startcodes und die für die Zeitrechnung
+benötigten Headerfelder unabhängig vom Rust-Code. Die Ergebnisse stimmten
+bei allen 1.378 codierten MPEG-2-Bildeinheiten (AU) überein. Bei beiden
+auffälligen Strömen lieferte auch GStreamers `mpegvideoparse` 1.28.2
+dieselben Bytes und Bildgrenzen. Eine separate Bruchrechnung bestätigte
+die Detailausgabe für 2.493 Intervalle und 12 Grenzverletzungen über
+alle untersuchten Anfangszeiten hinweg. Die AU-Nummerierung beginnt bei 0.
+
+| Strom | AU | Erstes Intervall | Befund vor der Entnahme | Zeitabstand zur Grenze |
+| --- | ---: | --- | ---: | ---: |
+| MCP10 CCETT | 0 | 2 Halbbildperioden | 322,95 Bit fehlen | 7,279 Takte zu spät |
+| MCP10 CCETT | 0 | 3 Halbbildperioden | 53.937,84 Bit fehlen | 1.806,928 Takte zu spät |
+| MCP10 CCETT | 1 | beide Varianten | 323,56 Bit fehlen | 7,280 Takte zu spät |
+| NTR Skipped V3 | 0 | `low_delay` | 19.922,79 Bit über der Kapazität | 119,536 Takte zu früh |
+
+Der Zeitabstand ergibt sich aus der Ankunft des letzten benötigten Bits
+bei einem Unterlauf bzw. dem Erreichen der Kapazität bei einem Überlauf.
+Zwischen zwei Startcodes ist dieser Zeitpunkt ein gewichtetes Mittel
+beider Ankunftszeiten. Selbst ein angenommener Fehler von **einem ganzen
+90-kHz-Takt pro Startcode** kann ihn höchstens um einen Takt verschieben.
+Die beiden Befunde bleiben bestehen. Die weiteren sieben mehrdeutigen
+Ströme scheitern bei der Belegung ausschließlich an AU 0 und nur bei
+einem Anfangsintervall von drei Halbbildperioden.
+
+Bei **MCP10 CCETT** fehlen für AU 1 selbst bei durchgehender Höchstrate
+7,28 Takte bis zur vollständigen Ankunft der Bilddaten. Der
+größte Ratenfehler liegt erst zwischen den Bildstartcodes 2 und 3.
+Er kann den früheren Unterlauf nicht erklären.
+
+Bei **NTR Skipped V3** fehlen in den Intervallen nach AU 0, 20 und 41
+rechnerisch 7.199,8, 3.599,488 und 3.599,8 Takte. Das entspricht bei
+25 Bildern/s fast genau zwei, einer und einer Bildperiode. Jeder Sprung
+folgt auf das erste Bild einer Gruppe. Ein lokaler Gegenversuch ließ
+den Prüfer bei diesen drei Bildern entsprechend länger warten. Dann
+passt die Ankunft aller Startcodes bei konstanter Höchstrate in ein
+gemeinsames Zeitfenster von 0,984 Takten. Die benötigten Daten waren
+jeweils erst beim letzten dieser Prüftermine vollständig vorhanden.
+Trotzdem lag die Belegung vor der ersten Entnahme weiter um 19.922,79
+Bit über der Grenze. Zudem zeigt `temporal_reference` gemäß
+[H.262 §6.3.9](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=64)
+keine solchen Wartezeiten an. Der Gegenversuch erklärt das Muster der
+Ratenabweichungen, bleibt aber eine Hypothese. Der Prüfer fügt bei
+diesem Strom keine Bildperioden hinzu.
+
+### Ratenabweichungen und Quantisierung
+
+Für 28 Ströme überschreitet die aus den Zeitangaben berechnete Rate bei
+allen zulässigen Anfangsintervallen mindestens einmal die angegebene
+Höchstrate. Die folgenden fünf brauchen selbst bei der günstigsten
+Anfangszeit mindestens einen zusätzlichen Takt. Die rechte Spalte
+berücksichtigt auch die Summe über mehrere aufeinanderfolgende Intervalle.
+
+| Strom | Größtes Defizit je Intervall in Takten | Größtes kumuliertes Defizit in Takten |
+| --- | ---: | ---: |
+| NTR Skipped V3 | 7.199,800 | 14.400,296 |
+| MCP10 CCETT | 989,000 | 989,000 |
+| GI From Tape | 0,962 | 2,497 |
+| TCEH Conf2 | 0,960 | 1,032 |
+| ATT Mismatch | 0,800 | 1,000 |
+
+Bei den übrigen **23** liegt das Maximum der kumulierten Überschreitung
+unter einem Takt. Ein separater Test prüft die Hypothese einer konstanten
+Rate (CBR) mit einer gemeinsamen Zeitlage für alle Bildstartcodes.
+Bei **20** passt die signalisierte Höchstrate. Bei **GI 9** passt
+eine um etwa 139 bis 164 Bit/s niedrigere konstante Rate. Das liegt
+innerhalb der [400-Bit/s-Stufung des Headerfelds](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=55).
+Bei **GI 6** und **TI CL 2** passt keine konstante Rate bis zur
+Obergrenze. Lässt man den ersten Startcode versuchsweise weg,
+passen bei beiden die restlichen
+Ankunftszeiten zur Höchstrate. Diese Beobachtung grenzt die Abweichung
+auf den Einstieg ein. Sie rechtfertigt kein Überspringen dieser Daten.
+
+Für diesen Test ist `x` die Bitposition am Ende des Bildstartcodes und
+`a` seine aus Entnahmezeit und `vbv_delay` berechnete Ankunft in
+90-kHz-Takten. Bei konstanter Rate `R` müssen die Werte
+`x × 90_000 / R − a` in ein gemeinsames Fenster von weniger als einem
+Takt passen. Für eine unbekannte Rate schneiden wir für alle Paare die
+offenen Intervalle `((Δa − 1) / Δx, (Δa + 1) / Δx)` für `90_000 / R`
+mit dem aus der Höchstrate erlaubten Bereich. Genau ein Takt ist
+ein Grenzfall und zählt hier nicht als Treffer. Das ist eine
+Sensitivitätsanalyse. Ein endlicher Verzögerungswert belegt keine
+konstante Rate. Für die formale Einordnung bleiben die jeweilige
+Testvorgabe und die Normfassung abzugleichen.
 
 ### Berechnung und Grenzen
 
@@ -491,8 +569,22 @@ Einzelne Dateien prüft das [Rust-Programm](examples/mpml.rs) auch direkt.
 
 ```sh
 benchmarks/target/release/examples/mpml input.m2v
+benchmarks/target/release/examples/mpml --vbv-details input.m2v
 benchmarks/target/release/examples/mpml input.m2v reference.i420 3 0.10
 ```
+
+Bei endlichem `vbv_delay` gibt [`--vbv-details`](examples/mpml/vbv/trace.rs)
+für jede mögliche Anfangsdauer (`initial_fields`) die Einzelmessungen
+auf stderr aus. `vbv_interval` endet am genannten Bildstartcode.
+`excess_ticks` ist die bei Höchstrate zusätzlich benötigte Zeit,
+`max_lag_ticks` das bisherige Maximum der kumulierten Überschreitung.
+`rmax_span_ticks` misst die gesamte Spannweite der Zeitabweichungen
+bei konstanter Höchstrate. `vbv_boundary` nennt den Abstand zur
+Puffergrenze in Bit und Takten. Liegt der Grenzübertritt außerhalb
+des aktuellen Ratenabschnitts, steht dort `outside_segment`. Der
+Detailmodus extrapoliert nicht über einen Ratenwechsel. Status und
+Pixelvergleich bleiben unverändert. Protokolle lokaler ISO-Läufe
+bleiben ebenso wie die Eingabedateien außerhalb von Repository und CI.
 
 Vor einer Konformitätsaussage bleiben die [maßgebliche H.262-Ausgabe](https://www.itu.int/rec/T-REC-H.262/en)
 und die Prüfverfahren einschließlich der anwendbaren Berichtigungen zu

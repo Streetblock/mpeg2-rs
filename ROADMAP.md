@@ -368,9 +368,10 @@ außerhalb des Decoders und des Plugins.
 
 1. Die IDCT-Tests mit dem vollständigen Wortlaut von ISO/IEC 23002-1,
    Anhänge A und B, abgleichen.
-2. Die beiden VBV-Grenzverletzungen und die Ratenabweichungen anhand
-   der Testvorgaben prüfen. Fehlende Anfangszeiten nach Möglichkeit
-   mit externen Decodierzeitstempeln klären.
+2. Die [nachgerechneten VBV-Befunde](benchmarks/CONFORMANCE.md#nachprüfung-der-beiden-pufferverletzungen)
+   für MCP10 CCETT und NTR Skipped V3 mit den Testvorgaben abgleichen.
+   Die Quantisierung der Zeitwerte und die sieben mehrdeutigen
+   Anfangsintervalle anhand der maßgeblichen Prüfverfahren klären.
 3. Die anwendbaren Verfahren und Toleranzen je Testvektor abgleichen.
    Bildzahl, Reihenfolge, Y, Cb und Cr je Bild und die Zeitstempel der
    GStreamer-Ausgabe getrennt prüfen.

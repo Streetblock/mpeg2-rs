@@ -5,7 +5,10 @@ use std::collections::VecDeque;
 
 #[path = "vbv/timing.rs"]
 mod timing;
+#[path = "vbv/trace.rs"]
+mod trace;
 use timing::Timing;
+use trace::Trace;
 
 #[derive(Clone, Copy, Debug)]
 struct At {
@@ -91,6 +94,8 @@ struct Explicit {
     peak: i128,
     rate_issue: Option<Issue>,
     occupancy_issue: Option<Issue>,
+    unknown_delay: Option<Issue>,
+    trace: Option<Box<Trace>>,
     has_interval: bool,
     lag: i128,
     max_lag: i128,
@@ -110,24 +115,25 @@ impl Explicit {
             self.has_interval = true;
             self.lag = (self.lag + excess).max(0);
             self.max_lag = self.max_lag.max(self.lag);
+            if let Some(trace) = &mut self.trace {
+                trace.interval(cfg, removal.at, excess, self.max_lag);
+            }
             if excess > 0 {
                 // Keep measuring occupancy at the signalled times even
                 // if the implied delivery rate exceeds its separate limit.
                 self.rate_issue
                     .get_or_insert(removal.at.issue("input rate above bit_rate"));
             }
-            if self.occupancy_issue.is_none() {
-                self.occupancy_issue = self.segment(cfg, left, marker).err();
-            }
+            self.segment(cfg, left, marker);
         }
         self.left = Some(marker);
-        if self.occupancy_issue.is_none() {
+        if self.occupancy_issue.is_none() || self.trace.is_some() {
             self.pending.push_back(removal);
         }
         Ok(())
     }
 
-    fn segment(&mut self, cfg: Config, left: Point, right: Point) -> Result<(), Issue> {
+    fn segment(&mut self, cfg: Config, left: Point, right: Point) {
         let dt = right.time - left.time;
         while self.pending.front().is_some_and(|p| p.time <= right.time) {
             let p = self.pending.pop_front().unwrap();
@@ -135,34 +141,52 @@ impl Explicit {
             // Keep the denominator until after the C.5/C.6 comparisons.
             let fullness =
                 (left.bits - start) * dt + (right.bits - left.bits) * (p.time - left.time);
-            if fullness > cfg.capacity * dt {
-                return Err(p.at.issue("buffer overflow"));
-            }
-            if fullness < (p.end - start) * dt {
-                return Err(p.at.issue("buffer underflow"));
+            let failure = if fullness > cfg.capacity * dt {
+                Some(("buffer overflow", cfg.capacity))
+            } else if fullness < (p.end - start) * dt {
+                Some(("buffer underflow", p.end - start))
+            } else {
+                None
+            };
+            if let Some((reason, limit)) = failure {
+                let issue = p.at.issue(reason);
+                self.occupancy_issue.get_or_insert(issue);
+                if let Some(trace) = &self.trace {
+                    trace.boundary(
+                        cfg,
+                        issue,
+                        left,
+                        right,
+                        start + limit,
+                        fullness - limit * dt,
+                    );
+                } else {
+                    self.pending.clear();
+                    return;
+                }
             }
             // Round outward only for the human-readable upper bound.
             self.peak = self.peak.max((fullness + dt - 1) / dt);
         }
-        Ok(())
     }
 
     fn finish(&mut self, cfg: Config) -> Result<i128, Issue> {
-        if let Some(issue) = self.occupancy_issue {
-            return Err(issue);
+        if self.unknown_delay.is_none()
+            && let (Some(left), Some(last)) = (self.left, self.pending.back())
+        {
+            // C.3.1 permits any final rate strictly below Rmax. Finishing
+            // exactly at the last removal minimizes occupancy at every earlier
+            // removal. All preceding pictures already arrived before 'left'.
+            let right = Point {
+                time: last.time,
+                bits: last.end,
+            };
+            self.segment(cfg, left, right);
         }
-        let (Some(left), Some(last)) = (self.left, self.pending.back()) else {
-            return Ok(self.peak);
-        };
-        // C.3.1 permits any final rate strictly below Rmax. Finishing
-        // exactly at the last removal minimizes occupancy at every earlier
-        // removal. All preceding pictures already arrived before 'left'.
-        let right = Point {
-            time: last.time,
-            bits: last.end,
-        };
-        self.segment(cfg, left, right)?;
-        Ok(self.peak)
+        match self.occupancy_issue.or(self.unknown_delay) {
+            Some(issue) => Err(issue),
+            None => Ok(self.peak),
+        }
     }
 }
 
@@ -220,7 +244,7 @@ struct Model {
 }
 
 impl Model {
-    fn new(cfg: Config, full: bool, previous: u8) -> Self {
+    fn new(cfg: Config, full: bool, previous: u8, details: bool) -> Self {
         let input = if full {
             Input::Full(Full {
                 level: cfg.capacity * cfg.second(),
@@ -228,7 +252,10 @@ impl Model {
                 full_recheck: None,
             })
         } else {
-            Input::Explicit(Explicit::default())
+            Input::Explicit(Explicit {
+                trace: details.then(|| Box::new(Trace::new(previous))),
+                ..Explicit::default()
+            })
         };
         Self {
             timing: Timing::new(previous),
@@ -269,7 +296,15 @@ impl Model {
                         return Err(at.issue("big picture requires a full buffer"));
                     }
                     // §6.3.9 explicitly permits inaccurate finite delays here.
-                    return Err(at.unknown("finite vbv_delay on low-delay big picture"));
+                    explicit
+                        .unknown_delay
+                        .get_or_insert(at.unknown("finite vbv_delay on low-delay big picture"));
+                }
+                if explicit.unknown_delay.is_some() {
+                    // The marker timeline is no longer reliable. Keep
+                    // checking subsequent big-picture sizes and preserve
+                    // violations measured before this gap.
+                    return Ok(());
                 }
                 let marker = Point {
                     time: self.time - i128::from(p.vbv_delay) * cfg.tick,
@@ -354,12 +389,12 @@ struct Report {
 }
 
 impl Check {
-    fn new(unit: AccessUnit) -> Self {
+    fn new(unit: AccessUnit, details: bool) -> Self {
         let cfg = Config::new(unit.sequence);
         let full = unit.picture.vbv_delay == u16::MAX;
         let models = timing::initial_durations(unit.sequence)
             .iter()
-            .map(|&previous| Model::new(cfg, full, previous))
+            .map(|&previous| Model::new(cfg, full, previous, details))
             .collect();
         Self {
             cfg,
@@ -431,7 +466,7 @@ impl Check {
             let rate_issue = match &model.input {
                 Input::Full(_) => None,
                 Input::Explicit(e) => {
-                    rates_known &= e.has_interval;
+                    rates_known &= e.has_interval && e.unknown_delay.is_none();
                     min_lag = min_lag.min(e.max_lag);
                     max_lag = max_lag.max(e.max_lag);
                     e.rate_issue
@@ -486,6 +521,7 @@ impl Counts {
 
 #[derive(Default)]
 pub(super) struct Verifier {
+    pub(super) details: bool,
     active: Option<Check>,
     full: usize,
     explicit: usize,
@@ -511,7 +547,7 @@ impl Verifier {
             self.explicit += 1;
         }
         self.active
-            .get_or_insert_with(|| Check::new(unit))
+            .get_or_insert_with(|| Check::new(unit, self.details))
             .push(unit, At { offset, au });
     }
 

@@ -224,7 +224,9 @@ fn run<R: Read>(
 
 fn execute() -> Result<ExitCode, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let reference = match args.as_slice() {
+    let details = args.first().is_some_and(|s| s == "--vbv-details");
+    let args = &args[usize::from(details)..];
+    let reference = match args {
         [_] => None,
         [_, path, peak, mean] => {
             let peak = peak
@@ -243,9 +245,15 @@ fn execute() -> Result<ExitCode, String> {
                 failed: None,
             })
         }
-        _ => return Err("usage: mpml INPUT.m2v [REFERENCE.i420 MAX_PEAK MAX_PLANE_MAE]".into()),
+        _ => {
+            return Err(
+                "usage: mpml [--vbv-details] INPUT.m2v [REFERENCE.i420 MAX_PEAK MAX_PLANE_MAE]"
+                    .into(),
+            );
+        }
     };
     let mut stats = Stats::default();
+    stats.vbv.details = details;
     let mut data = Vec::new();
     // Bound a single local test case independently of the parser's AU cap.
     const MAX: u64 = 128 * 1024 * 1024;
