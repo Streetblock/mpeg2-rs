@@ -1,0 +1,271 @@
+//! Check one raw elementary stream in presentation order. An optional
+//! tightly packed I420 reference and explicit limits enable a pixel check.
+//! Never silently treat successful parsing as a decoder conformance verdict.
+#![forbid(unsafe_code)]
+use mpeg2::video::{DisplayDecoder, Frame, Parser, Reject, Step};
+use std::io::{BufReader, Read};
+use std::{env, fs::File, process::ExitCode};
+
+#[path = "mpml/headers.rs"]
+mod headers;
+
+#[derive(Default)]
+struct Stats {
+    coded: usize,
+    fields: usize,
+    frames: usize,
+    kinds: [usize; 3],
+    padding: usize,
+    headers: usize,
+    worst_peak: [u8; 3],
+    worst_mean: [f64; 3],
+}
+
+struct Reference<R> {
+    input: R,
+    peak: u8,
+    mean: f64,
+    failed: Option<String>,
+}
+
+impl<R: Read> Reference<R> {
+    fn compare(&mut self, frame: Frame<'_>, stats: &mut Stats) -> Result<(), String> {
+        let mut line = [0u8; 720];
+        for (i, plane) in [frame.y, frame.cb, frame.cr].into_iter().enumerate() {
+            let name = ["Y", "Cb", "Cr"][i];
+            let mut peak = 0u8;
+            let mut sum = 0u64;
+            for samples in plane.rows() {
+                let row = line
+                    .get_mut(..samples.len())
+                    .ok_or("unsupported plane width")?;
+                self.input
+                    .read_exact(row)
+                    .map_err(|e| format!("reference frame {} {name}: {e}", stats.frames))?;
+                for (&actual, &expected) in samples.iter().zip(row.iter()) {
+                    let delta = actual.abs_diff(expected);
+                    peak = peak.max(delta);
+                    sum += u64::from(delta);
+                }
+            }
+            let mean = sum as f64 / (plane.width() * plane.height()) as f64;
+            stats.worst_peak[i] = stats.worst_peak[i].max(peak);
+            stats.worst_mean[i] = stats.worst_mean[i].max(mean);
+            if (peak > self.peak || mean > self.mean) && self.failed.is_none() {
+                self.failed = Some(format!(
+                    "frame {} {name}: peak {peak}, MAE {mean:.8}",
+                    stats.frames
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run<R: Read>(
+    data: &[u8],
+    mut reference: Option<Reference<R>>,
+    stats: &mut Stats,
+) -> Result<(), String> {
+    let mut parser = Parser::new();
+    let mut decoder = DisplayDecoder::new();
+    let mut offset = 0;
+    let mut group = 0;
+    let mut last = None;
+    let mut emit =
+        |(epoch, tag): (usize, u16), frame: Frame<'_>, stats: &mut Stats| -> Result<(), String> {
+            if tag != frame.picture.temporal_reference {
+                return Err(format!("tag mismatch on output {}", stats.frames));
+            }
+            if let Some((prior, tr)) = last
+                && prior == epoch
+                && !frame.sequence.low_delay
+                && tag != (tr + 1) % 1024
+            {
+                return Err(format!(
+                    "temporal_reference {tr} -> {tag} on output {}",
+                    stats.frames
+                ));
+            }
+            last = Some((epoch, tag));
+            if let Some(r) = &mut reference {
+                r.compare(frame, stats)?;
+            }
+            match frame.picture.coding_type {
+                kind @ 1..=3 => stats.kinds[usize::from(kind - 1)] += 1,
+                kind => return Err(format!("unexpected MPEG-2 picture type {kind}")),
+            }
+            stats.frames += 1;
+            Ok(())
+        };
+    while offset < data.len() {
+        let tail = &data[offset..];
+        let unit = match parser.parse(tail, true) {
+            Step::Picture(unit) => unit,
+            // Only zero stuffing outside pictures is harmless. Never drop
+            // rejected access units to force a match with a shorter oracle.
+            Step::Skip {
+                size,
+                reason: Reject::Unsynchronized,
+            } if tail[..size].iter().all(|&b| b == 0) => {
+                stats.padding += size;
+                offset += size;
+                continue;
+            }
+            bad => return Err(format!("byte {offset}, AU {}: {bad:?}", stats.coded)),
+        };
+        let coded = &tail[..unit.size];
+        if unit.gop.is_some() {
+            group += 1;
+        }
+        if let Err(why) = headers::check(unit.sequence, unit.picture, coded) {
+            if stats.headers == 0 {
+                eprintln!("first header outside selected bounds at byte {offset}: {why}");
+            }
+            stats.headers += 1;
+        }
+        let tag = (group, unit.picture.temporal_reference);
+        if let Some((tag, frame)) = decoder
+            .push(coded, tag)
+            .map_err(|e| format!("byte {offset}, AU {}: {e:?}", stats.coded))?
+        {
+            emit(tag, frame, stats)?;
+        }
+        stats.coded += 1;
+        stats.fields += usize::from(unit.picture.picture_structure != 3);
+        offset += unit.size;
+        if coded.ends_with(&[0, 0, 1, 0xb7]) {
+            if let Some((tag, frame)) = decoder.drain() {
+                emit(tag, frame, stats)?;
+            }
+            group += 1;
+        }
+    }
+    if decoder.pending_field().is_some() {
+        return Err("unpaired final field".into());
+    }
+    if let Some((tag, frame)) = decoder.drain() {
+        emit(tag, frame, stats)?;
+    }
+    if stats.frames == 0
+        || !stats.fields.is_multiple_of(2)
+        || stats.frames + stats.fields / 2 != stats.coded
+    {
+        return Err("missing or extra frame".into());
+    }
+    if let Some(mut r) = reference {
+        if r.input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err("extra reference bytes after final frame".into());
+        }
+        if let Some(why) = r.failed {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
+fn execute() -> Result<(), String> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let reference = match args.as_slice() {
+        [_] => None,
+        [_, path, peak, mean] => {
+            let peak = peak
+                .to_str()
+                .and_then(|v| v.parse::<u8>().ok())
+                .ok_or("invalid peak")?;
+            let mean = mean
+                .to_str()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| (0.0..=255.0).contains(v))
+                .ok_or("invalid mean")?;
+            Some(Reference {
+                input: BufReader::new(File::open(path).map_err(|e| e.to_string())?),
+                peak,
+                mean,
+                failed: None,
+            })
+        }
+        _ => return Err("usage: mpml INPUT.m2v [REFERENCE.i420 MAX_PEAK MAX_PLANE_MAE]".into()),
+    };
+    let mut stats = Stats::default();
+    let mut data = Vec::new();
+    // Bound a single local test case independently of the parser's AU cap.
+    const MAX: u64 = 128 * 1024 * 1024;
+    File::open(&args[0])
+        .and_then(|f| f.take(MAX + 1).read_to_end(&mut data))
+        .map_err(|e| e.to_string())?;
+    if data.len() as u64 > MAX {
+        return Err("test stream exceeds 128 MiB".into());
+    }
+    let compared = reference.is_some();
+    let result = run(&data, reference, &mut stats);
+    println!(
+        "coded={} fields={} frames={} ipb={:?} padding={} header_warnings={}",
+        stats.coded, stats.fields, stats.frames, stats.kinds, stats.padding, stats.headers
+    );
+    if compared {
+        println!(
+            "peak_y_cb_cr={:?} worst_frame_mae_y_cb_cr={:.8?}",
+            stats.worst_peak, stats.worst_mean
+        );
+    }
+    result?;
+    if stats.headers != 0 {
+        return Err("input outside selected profile/level bounds".into());
+    }
+    println!(
+        "{}",
+        if compared {
+            "reference comparison passed"
+        } else {
+            "decode only, no pixel verdict"
+        }
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match execute() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const KEY: &[u8] = &[
+        0, 0, 1, 0xb3, 1, 0, 16, 0x13, 9, 0xc4, 0x23, 0x80, 0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0,
+        0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8, 0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0x41, 0x80, 0, 0, 1, 1,
+        0x13, 0x34, 0xa5, 0x2a, 0xa2,
+    ];
+    #[test]
+    fn strict_oracle_rejects_spurious_bytes_and_errors_on_one_small_plane() {
+        let mut truth = [[129u8; 256].as_slice(), &[130; 64], &[125; 64]].concat();
+        let check = |data: &[u8], input: &[u8], peak, mean| {
+            run(
+                data,
+                Some(Reference {
+                    input,
+                    peak,
+                    mean,
+                    failed: None,
+                }),
+                &mut Stats::default(),
+            )
+        };
+        check(KEY, &truth, 0, 0.).unwrap();
+        assert!(check(&[], &[], 0, 0.).is_err());
+        assert!(check(KEY, &truth[..383], 0, 0.).is_err());
+        truth[383] += 1;
+        assert!(check(KEY, &truth, 0, 1.).is_err());
+        assert!(check(KEY, &truth, 1, 0.01).is_err());
+        check(KEY, &truth, 1, 1. / 64.).unwrap();
+        truth.push(0);
+        assert!(check(KEY, &truth, 1, 1.).is_err());
+        assert!(check(&[&[9][..], KEY].concat(), &truth[..384], 1, 1.).is_err());
+    }
+}

@@ -409,7 +409,9 @@ The library currently extracts a selected program's PES payloads. Some
 section-based stream types are passed through as raw TS payloads. Scrambled
 payloads are reported and discarded. The Rust video parser frames coded
 pictures. The Rust decoder reconstructs progressive and interlaced I/P/B
-video. Full Main Profile @ Main Level conformance remains unverified.
+video. The [Main Profile @ Main Level checks](benchmarks/CONFORMANCE.md)
+found a missing requirement. The decoder cannot yet handle the required
+MPEG-1 constrained streams or D-picture-only streams.
 The [internal bit writer](src/video/encoder.rs) emits headers and test
 streams into caller-provided storage. There is no public video encoder yet.
 

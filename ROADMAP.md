@@ -3,8 +3,9 @@
 **Stand 24. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
 Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
 codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I-, P- und
-B-Bilder als Vollbilder oder Halbbildpaare. Für M5 steht die
-Konformitätsprüfung aus. Der Bitwriter für M6 erzeugt bereits die Header
+B-Bilder als Vollbilder oder Halbbildpaare. Die [Prüfung für M5](benchmarks/CONFORMANCE.md)
+zeigt eine Lücke bei der geforderten MPEG-1-Kompatibilität.
+Der Bitwriter für M6 erzeugt bereits die Header
 unserer Testströme. Der TS-Muxer kann parallel entstehen.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
@@ -294,18 +295,27 @@ halten Durchsatz, Speicher und Abweichungen zur Referenz fest.
 
 **Abnahme für M5**
 
-Für jede Testsequenz Bildzahl, Reihenfolge, Zeitstempel und
-Y-, Cb- und Cr-Werte pro Bild prüfen. Für Rundungsabweichungen die zum
-Testvektor gehörenden Konformitätsgrenzen anwenden. FFmpeg und OxideAV
-liefern zusätzliche Vergleiche. Vor einer MP@ML-Aussage auch die geforderte
-MPEG-1-Decodierkompatibilität einschließlich reiner D-Bild-Sequenzen prüfen.
+Von 43 regulären Strömen des ISO-Hauptprofilverzeichnisses decodiert
+M5d 36 vollständig. Bei den 1.185 Bildern beträgt die größte Abweichung
+zum MSSG-Referenzdecoder eine Stufe. Die [Prüfergebnisse](benchmarks/CONFORMANCE.md)
+dokumentieren auch die sieben Ablehnungen und die gesonderten Grenzfälle.
+
+1. MPEG-1 anhand der Sequenzsyntax erkennen und die geforderten I/P/B-
+   und reinen D-Bild-Sequenzen unterstützen. Die [beiden eigenen Proben](benchmarks/examples/mpeg1_conformance.rs)
+   müssen im Kern und im Plugin funktionieren. Die MPEG-2-Syntax bleibt strikt.
+2. Die Eingangsbedingungen des LEP-Falls und den Einstieg bei schrittweiser
+   Intra-Aktualisierung klären. Die gesamte Serie erneut prüfen.
+3. Die anwendbaren Verfahren und Toleranzen je Testvektor sowie die IDCT-
+   und Puffernachweise abgleichen. Bildzahl, Reihenfolge, Y, Cb und Cr
+   je Bild und die Zeitstempel der GStreamer-Ausgabe getrennt prüfen.
 
 ### M6 · Encoder
 
 Der [interne Bitwriter](src/video/encoder.rs) schreibt bereits Bits,
 Startcodes, Sequenz-, Bild- und Slice-Header in einen vom Aufrufer
-bereitgestellten Puffer. Er braucht weder Heap noch `std`. Derzeit bindet
-ihn nur der [Referenztest](tests/interlaced_reference.rs) ein. Er prüft
+bereitgestellten Puffer. Er braucht weder Heap noch `std`. Der [Referenztest](tests/interlaced_reference.rs) und die
+[Profil- und Levelprüfung](tests/mpml.rs) verwenden ihn bereits.
+Der Referenztest prüft
 feste Sollbytes, Ausrichtung, Platzmangel und die unabhängige Decodierung
 durch libav. Die vorgegebenen Makroblöcke und VLCs bleiben Testdaten.
 

@@ -10,6 +10,8 @@ Bei der reinen Rust-Verarbeitung ausgerichteter Pakete bleibt
 Dieser Workspace hat eine eigene Lockdatei. Die Vergleichsbibliotheken
 werden weder ins Plugin noch ins veröffentlichbare Kern-Crate eingebunden.
 Die [Befehle zum Wiederholen](#wiederholen) stehen am Ende.
+Die [MP@ML-Prüfung](CONFORMANCE.md) dokumentiert die Ergebnisse für
+die ISO-Prüfströme und die offenen Anforderungen an den Decoder.
 
 ## Messaufbau
 
