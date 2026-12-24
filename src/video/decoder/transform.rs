@@ -185,10 +185,7 @@ fn idct_samples<T: Copy + Default>(block: &[i32; 64], convert: impl Fn(i64) -> T
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
     use super::*;
-    use core::f64::consts::{FRAC_1_SQRT_2, PI};
 
     #[test]
     fn scan_orders_and_scale_breakpoints() {
@@ -284,145 +281,9 @@ mod tests {
             assert_eq!(block[0], if sign < 0 { -2048 } else { 2047 });
         }
     }
-
-    fn basis(x: usize, k: usize) -> f64 {
-        if k == 0 {
-            FRAC_1_SQRT_2 / 2.0
-        } else {
-            (PI * ((2 * x + 1) * k) as f64 / 16.0).cos() / 2.0
-        }
-    }
-
-    // Measure the signed transform before adding a prediction or clipping
-    // an intra sample to u8. Negative errors would otherwise disappear.
-    fn signed_idct(block: &[i32; 64]) -> [i16; 64] {
-        idct_samples(block, |v| v.clamp(-256, 255) as i16)
-    }
-
-    #[test]
-    fn annex_a_dc_and_mismatch_family() {
-        // All 4096 H.262 Annex A.1 item 4 blocks, including negative DC.
-        let last = core::array::from_fn::<_, 8, _>(|x| basis(x, 7));
-        for dc in -2048..=2047 {
-            let mut block = [0; 64];
-            block[0] = dc;
-            block[63] = (dc & 1) ^ 1;
-            let intra = idct(&block);
-            for (i, sample) in signed_idct(&block).into_iter().enumerate() {
-                let exact = f64::from(dc) / 8.0 + f64::from(block[63]) * last[i / 8] * last[i % 8];
-                let expected = exact.round().clamp(-256.0, 255.0) as i16;
-                assert!(sample.abs_diff(expected) <= 1, "dc={dc}, sample={i}");
-                assert_eq!(intra[i], sample.clamp(0, 255) as u8);
-            }
-        }
-    }
-
-    // Independent separable matrix product. Each pass transposes its
-    // output so the next pass reads the other axis in contiguous rows.
-    fn reference_pass(input: &[f64; 64], matrix: &[[f64; 8]; 8]) -> [f64; 64] {
-        let mut out = [0.0; 64];
-        for (y, row) in input.as_chunks::<8>().0.iter().enumerate() {
-            for (x, weights) in matrix.iter().enumerate() {
-                let mut sum = 0.0;
-                for i in 0..8 {
-                    sum += row[i] * weights[i];
-                }
-                out[x * 8 + y] = sum;
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn signed_idct_statistics_and_saturation() {
-        // Supplementary accuracy regression using ITU-T H.263 (03/1996)
-        // Annex A.1–A.9. H.262 Annex A.1 item 2 references IEEE 1180-1990,
-        // whose conformance procedure must be verified separately.
-        const COUNT: i32 = 10_000;
-        let inverse = core::array::from_fn(|x| core::array::from_fn(|k| basis(x, k)));
-        let forward = core::array::from_fn(|k| core::array::from_fn(|x| inverse[x][k]));
-        assert_eq!(signed_idct(&[0; 64]), [0; 64]);
-        for sign in [1, -1] {
-            let mut state = 1u32;
-            for (low, high) in [(-256, 255), (-5, 5), (-300, 300)] {
-                let mut bias = [0i32; 64];
-                let mut energy = [0i32; 64];
-                for _ in 0..COUNT {
-                    let pixels = core::array::from_fn(|_| {
-                        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                        let u = f64::from(state & 0x7fff_fffe) / f64::from(i32::MAX);
-                        let value = low + (u * f64::from(high - low + 1)) as i32;
-                        f64::from(sign * value)
-                    });
-                    let coeffs = reference_pass(&reference_pass(&pixels, &forward), &forward)
-                        .map(|v| v.round().clamp(-2048.0, 2047.0) as i32);
-                    let rows = reference_pass(&coeffs.map(f64::from), &inverse);
-                    let expected = reference_pass(&rows, &inverse);
-                    let actual = signed_idct(&coeffs);
-                    for i in 0..64 {
-                        let exact = expected[i].round() as i32;
-                        // All blocks in these sets meet the precondition
-                        // for H.262 Annex A.1 item 3 (before saturation).
-                        assert!((-384..=383).contains(&exact));
-                        let value = i32::from(actual[i]);
-                        if !(-257..=256).contains(&exact) {
-                            assert_eq!(value, exact.clamp(-256, 255));
-                        }
-                        let error = value - exact.clamp(-256, 255);
-                        assert!(
-                            error.abs() <= 1,
-                            "sample={i}, expected={exact}, got={value}"
-                        );
-                        bias[i] += error;
-                        energy[i] += error * error;
-                    }
-                }
-                // Compare exact sums for each position and each data set.
-                // A.7 limits absolute mean errors to 0.015 and 0.0015,
-                // and mean square errors to 0.06 and 0.02 respectively.
-                for i in 0..64 {
-                    assert!(bias[i].abs() * 1000 <= 15 * COUNT);
-                    assert!(energy[i] * 100 <= 6 * COUNT);
-                }
-                let total_bias = bias.iter().sum::<i32>();
-                let total_energy = energy.iter().sum::<i32>();
-                let samples = f64::from(64 * COUNT);
-                std::eprintln!(
-                    "IDCT [{low},{high}] sign={sign} mean={:.8} mse={:.8} max_abs_mean={:.6} max_mse={:.6}",
-                    f64::from(total_bias) / samples,
-                    f64::from(total_energy) / samples,
-                    f64::from(bias.map(i32::abs).into_iter().max().unwrap()) / f64::from(COUNT),
-                    f64::from(*energy.iter().max().unwrap()) / f64::from(COUNT),
-                );
-                assert!(total_bias.abs() * 10_000 <= 15 * 64 * COUNT);
-                assert!(total_energy * 100 <= 2 * 64 * COUNT);
-            }
-        }
-    }
-
-    #[test]
-    fn fixed_point_matches_direct_two_dimensional_cosine_sum() {
-        let table: [[f64; 8]; 8] = core::array::from_fn(|x| core::array::from_fn(|k| basis(x, k)));
-        let mut seed = 0x6138_1827_u32;
-        for range in [8, 128, 2048] {
-            for _ in 0..32 {
-                let mut block = core::array::from_fn(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 17;
-                    seed ^= seed << 5;
-                    (seed % (2 * range)) as i32 - range as i32
-                });
-                block[0] = 1024;
-                let intra = idct(&block);
-                for (i, sample) in signed_idct(&block).into_iter().enumerate() {
-                    let mut sum = 0.0;
-                    for (j, &coef) in block.iter().enumerate() {
-                        sum += f64::from(coef) * table[i / 8][j / 8] * table[i % 8][j % 8];
-                    }
-                    assert!(sample.abs_diff(sum.round().clamp(-256.0, 255.0) as i16) <= 1);
-                    assert_eq!(intra[i], sample.clamp(0, 255) as u8);
-                }
-            }
-        }
-    }
 }
+
+#[cfg(test)]
+mod accuracy;
+#[cfg(test)]
+mod bounds;

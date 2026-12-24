@@ -1,6 +1,6 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5h. Die Abnahme ist offen.**
+**Stand 24. Dezember 2026, M5i. Die Abnahme ist offen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
 (`a5c1356`) scheiterten beide [eigenen MPEG-1-Proben](../tests/pictures/mpeg1.rs)
@@ -223,6 +223,77 @@ prüfen beide Feldfolgen und den Wechsel der Bildstruktur. Im
 Makroblock eines 32 × 16-Bildes die Grenze. Der Vergleich verarbeitet
 alle 134 Bilder und erkennt auch die absichtlich abweichende Referenzausgabe.
 
+## Genauigkeit der IDCT
+
+[H.262 (2012), Anhang A](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=143)
+verlangt die Genauigkeit nach [ISO/IEC 23002-1:2006](https://www.iso.org/standard/42030.html)
+einschließlich der Anhänge A und B. [Korrigendum 2 von 2006](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-200605-S%21Cor2%21PDF-E&lang=e&type=items#page=7)
+ersetzte den Verweis auf die zurückgezogene IEEE 1180. Die Tests laufen
+mit selbst erzeugten Daten und ohne externe Referenzsoftware.
+
+### Vergleich mit der mathematischen Referenz
+
+Die [Testreferenz](../src/video/decoder/transform/accuracy.rs) berechnet
+Vorwärts- und Rücktransformation durch zwei Matrixprodukte mit `f64`.
+Für jeden Wertebereich startet der Generator nach §5.5.1.2 mit dem
+Zustand 1. Der zweite Durchgang kehrt die Vorzeichen der Eingabewerte
+vor der Vorwärtstransformation um. Nach der Rundung werden die
+Koeffizienten auf −2.048 bis 2.047 begrenzt. Die Rücktransformation
+rundet halbe Werte von null weg. Wir prüfen den Fehler bereits vor
+der Begrenzung auf −256 bis 255. Die Statistik nach §5.5.1.3 verwendet
+die begrenzten Werte.
+
+In M5h lief der Generator über alle drei Bereiche weiter. Auch die
+Rundung der vier in §5.2 genannten Frequenzpositionen war unvollständig.
+Ein zusätzlicher lokaler Vergleich mit direkter zweidimensionaler
+Summation in `long double` zeigte bei weiteren Frequenzen Rundungsunterschiede
+an exakt halben Werten. Die Testreferenz fasst in solchen Grenzfällen
+die Kosinusterme mit ganzzahligen Gewichten zusammen. Wenn sich alle
+irrationalen Terme aufheben, lässt sich der Wert als Vielfaches von
+1/8 exakt runden. Im erneuten Vergleich stimmten für 80.000 Blöcke
+die erzeugten Eingaben, die gerundeten DCT-Koeffizienten und die
+IDCT-Referenzwerte jeweils an allen 5.120.000 Positionen überein.
+
+Die drei Grundbereiche sind −256 bis 255, −5 bis 5 und −300 bis 300.
+Der zusätzliche Bereich umfasst −384 bis 383. Die Auswahl der langen
+Reihen folgt [Hinds et al., Abschnitt 2.1](https://doi.org/10.1117/12.740220).
+Für jede Reihe und jedes Vorzeichen gelten separat die strengeren Grenzen
+des Kurztests. Die Tabelle zeigt das jeweilige Maximum über alle acht
+Reihen, einschließlich des vierten Bereichs.
+
+| Prüfgröße | Grenze im Kurztest | 10.000 Blöcke je Reihe | 1.000.000 Blöcke je Reihe |
+| --- | ---: | ---: | ---: |
+| Größte absolute Abweichung | 1 | 1 | 1 |
+| Betrag des mittleren Fehlers je Position | 0,015 | 0,0002 | 0,00001 |
+| Mittlerer quadratischer Fehler je Position | 0,06 | 0,0002 | 0,000023 |
+| Betrag des mittleren Fehlers insgesamt | 0,0015 | 0,0000046875 | 0,0000006094 |
+| Mittlerer quadratischer Fehler insgesamt | 0,02 | 0,0000171875 | 0,0000125781 |
+
+Der Nullblock ergibt exakt null. Bei allen 4.096 DC-Blöcken mit
+Mismatch-Korrektur aus [H.262 (2000), Anhang A, Punkt 4](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-200002-S%21%21PDF-E&lang=e&type=items#page=133)
+stimmen sämtliche Ergebnisse bereits vor der Begrenzung exakt überein.
+Weitere 2.046 Blöcke mit horizontaler oder vertikaler Frequenz 4 prüfen
+gezielt die Sättigung der Intra-Ausgabe und der vorzeichenbehafteten
+Differenzen.
+
+### Fehlergrenze für den Festkommakern
+
+Der [Intervalltest](../src/video/decoder/transform/bounds.rs) prüft
+alle 64 eindimensionalen Gewichte anhand ganzzahliger Quadratwurzeln.
+Die Abweichung beträgt je Gewicht höchstens 2⁻²⁴. Beide Faktoren eines
+zweidimensionalen Gewichts haben einen Betrag von höchstens 1/2.
+Daher ist der Fehler ihres Produkts ebenfalls höchstens 2⁻²⁴.
+Der Kern rundet erst nach beiden Durchgängen. Pro Ausgangswert ist
+der Fehler vor dem Runden höchstens 64 × 2.048 × 2⁻²⁴ = 1/128.
+Nach dem Runden können die ganzzahligen Werte höchstens eine Stufe
+auseinanderliegen. Begrenzen auf dasselbe Intervall vergrößert den Fehler
+nicht. Die Mittelwerte werden zusätzlich statistisch geprüft.
+
+**Offen bleibt der formale Abgleich** der DC-Fälle und der langen
+Prüfreihen mit dem vollständigen Wortlaut der Anhänge A und B von
+ISO/IEC 23002-1. M5i ändert ausschließlich Tests und Dokumentation.
+Die Ergebnisse der ISO-Prüfströme stammen weiterhin aus M5h.
+
 ## Eigene Prüfungen
 
 - Bei zwei neu erzeugten MPEG-1-Strömen stimmen 120 Bildeinheiten
@@ -237,11 +308,6 @@ alle 134 Bilder und erkennt auch die absichtlich abweichende Referenzausgabe.
   anderem 720 × 576, 720 × 480 und 352 × 288, DC-Genauigkeiten, Grenzwerte
   für `f_code`, horizontale und vertikale Bewegung sowie die Anzeigereihenfolge.
   Alle sichtbaren Samples stimmten im zusätzlichen libav-Lauf exakt überein.
-- Die [IDCT-Tests](../src/video/decoder/transform.rs) decken alle 4.096
-  DC-Werte mit Mismatch-Korrektur und 60.000 Blöcke gegen eine unabhängige
-  Gleitkommarechnung ab. Der größte Fehler betrug eine Stufe. Die Statistik
-  orientiert sich an [H.263 (1996), Anhang A](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.263-199603-S%21%21PDF-E&lang=e&type=items#page=32).
-  Der vollständige Nachweis gemäß H.262 Anhang A und IEEE 1180 steht aus.
 - Die [Headerprüfung](examples/mpml/headers.rs) prüft ausgewählte Grenzen
   der Signalisierung. Die tatsächliche VBV-Belegung und Dauerlast sind offen.
   Rohe Elementarströme liefern keine Transportzeitstempel. Dafür gibt es
@@ -261,7 +327,7 @@ cargo test --locked -p gst-plugin-mpeg2rs --test video_parse --test decoder
 cargo test --locked -p gst-plugin-mpeg2rs --test decoder -- --ignored
 cargo test --locked --all-features --test mpeg1_reference -- --ignored
 cargo test --locked -p gst-plugin-mpeg2rs --test mpeg1
-cargo test --locked --all-features --lib video::decoder::transform -- --nocapture
+cargo test --locked --release --all-features --lib video::decoder::transform -- --include-ignored --nocapture
 cargo test --locked --release --manifest-path benchmarks/Cargo.toml --example mpml
 cargo run --locked --release --manifest-path benchmarks/Cargo.toml --example mpeg1_conformance
 ```

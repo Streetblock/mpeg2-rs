@@ -410,9 +410,14 @@ comparison separately.
 ```sh
 cargo test --locked
 cargo test --locked --all-features
+cargo test --locked --release --all-features --lib video::decoder::transform -- --include-ignored --nocapture
 MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra --test prediction --test bidirectional --test interlaced --test mpeg1 --test refresh
 cargo test --locked --features alloc --test gstreamer --test prediction_reference --test interlaced_reference --test mpeg1_reference --test refresh -- --ignored
 ```
+
+The [IDCT accuracy checks](benchmarks/CONFORMANCE.md#genauigkeit-der-idct)
+generate their inputs locally. The regular tests cover 80,000 random blocks.
+The release command also runs the longer eight-million-block comparison.
 
 The last command requires `gst-launch-1.0`, `videotestsrc`, `interlace`, `mpeg2enc`,
 `mpegvideoparse`, `multifilesink`, `mpegtsmux`, `tsdemux` and the GStreamer libav plugin.

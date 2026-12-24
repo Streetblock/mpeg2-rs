@@ -6,6 +6,7 @@ codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I-, P- und
 B-Bilder als Vollbilder oder Halbbildpaare und unterstützt MPEG-1 einschließlich
 reiner D-Bild-Sequenzen. M5g ermöglicht den Wiedereinstieg über schrittweise
 Intra-Aktualisierung. M5h prüft die Prädiktionszähler pro Makroblock.
+M5i prüft die IDCT mit eigenen Testblöcken und einer rechnerischen Fehlergrenze.
 Mit dem optionalen Wiedergabemodus von M5f laufen
 alle 43 regulären Prüfströme durch. Die [Abnahme für M5](benchmarks/CONFORMANCE.md)
 bleibt offen.
@@ -198,6 +199,8 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5e · umgesetzt | MPEG-1 I/P/B und D-Bild-Sequenzen im Kern und Plugin | Eigene Vektoren, GStreamer und lokale Referenzläufe vergleichen |
 | 5f · umgesetzt | Reservierte Seitenverhältnisse optional zulassen, Nullfüllung nach Sequenzende im Plugin behandeln | Alle 16 Codes, I/P/B-Ausgabe und beide Parserpfade prüfen |
 | 5g · umgesetzt | Schrittweise Intra-Aktualisierung nach Einstieg oder Referenzverlust | Nur vollständige Bilder freigeben, Bildwerte und Zeitstempel nach Wiederaufnahme prüfen |
+| 5h · umgesetzt | Optionale Prädiktionszähler je Makroblock | Grenzfälle 131 und 132 sowie Wechsel zwischen Voll- und Halbbildern prüfen |
+| 5i · Normabgleich offen | Genauigkeit der inversen diskreten Kosinustransformation (IDCT) | Fehlergrenze, DC-Fälle und acht Millionen Testblöcke geprüft. Anhänge A und B von ISO/IEC 23002-1 vollständig abgleichen |
 
 **M5a · I-Bilder**
 
@@ -340,11 +343,21 @@ Im [lokalen Vergleich](benchmarks/CONFORMANCE.md#prädiktionszähler-pro-makrobl
 lag der höchste Wert bei 131. Eigene Grenzfälle prüfen, dass ab 132 ein
 Verstoß gemeldet wird und der Bildvergleich weiterläuft.
 
+**M5i · Genauigkeit der IDCT**
+
+Die [Tests](src/video/decoder/transform/accuracy.rs) erzeugen die Blöcke
+selbst. Beim Vergleich mit einer unabhängigen Gleitkommarechnung wich
+kein Ausgabewert um mehr als eine Stufe ab. Die [rechnerische Schranke](src/video/decoder/transform/bounds.rs)
+gilt für beliebige 8 × 8-Blöcke mit vorzeichenbehafteten 12-Bit-Koeffizienten.
+Der [Prüfbericht](benchmarks/CONFORMANCE.md#genauigkeit-der-idct) trennt
+die gemessenen Ergebnisse vom noch offenen formalen Nachweis.
+
 **Abnahme für M5**
 
-1. Die Nachweise für die inverse diskrete Kosinustransformation (IDCT)
-   und den Videopuffer (VBV) vervollständigen.
-2. Die anwendbaren Verfahren und Toleranzen je Testvektor abgleichen.
+1. Die IDCT-Tests mit dem vollständigen Wortlaut von ISO/IEC 23002-1,
+   Anhänge A und B, abgleichen.
+2. Den Nachweis für die tatsächliche Belegung des Videopuffers (VBV) ergänzen.
+3. Die anwendbaren Verfahren und Toleranzen je Testvektor abgleichen.
    Bildzahl, Reihenfolge, Y, Cb und Cr je Bild und die Zeitstempel der
    GStreamer-Ausgabe getrennt prüfen.
 
