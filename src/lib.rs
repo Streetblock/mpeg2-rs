@@ -1,4 +1,4 @@
-//! MPEG-2 transport and video parsing without `std` or I/O.
+//! MPEG-2 transport, video parsing and intra decoding without `std` or I/O.
 //!
 //! Use [`ts::Packet`] when the boundary and size of each input frame are known.
 //! Feed arbitrary chunks to [`ts::Synchronizer`] to locate packet boundaries
@@ -7,6 +7,7 @@
 //! program selection and demultiplexing with `ts::demux::Demuxer`.
 //! [`video::Parser`] frames an elementary video stream independently of
 //! the transport and does not require an allocator.
+//! With `alloc`, `video::IntraDecoder` reconstructs 4:2:0 I-pictures.
 
 #![no_std]
 #![forbid(unsafe_code)]

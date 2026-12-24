@@ -7,6 +7,11 @@
 mod syntax;
 pub use syntax::*;
 
+#[cfg(feature = "alloc")]
+mod intra;
+#[cfg(feature = "alloc")]
+pub use intra::{DecodeError, Frame, IntraDecoder, Plane};
+
 /// Upper bound on one coded picture, including its leading headers.
 /// This is a resource limit of this implementation, not a syntax limit.
 pub const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -327,6 +332,9 @@ impl Parser {
                     }
                     p.coding_extension = true;
                 }
+                // Quantisation matrices belong to the picture extension
+                // area, before the first slice (§6.2.2.2.1).
+                3 if !p.coding_extension || p.slices != 0 => return Err(Reject::Incomplete),
                 // Sequence scalability can change the slice syntax (§6.2.4).
                 5 => return Err(Reject::UnsupportedScalability),
                 1 | 2 | 8 => return Err(Reject::Incomplete),

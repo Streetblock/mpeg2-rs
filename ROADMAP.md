@@ -2,9 +2,9 @@
 
 **Stand 24. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
 Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
-codierten Bilder an einen vorhandenen Decoder. Als Nächstes beginnen wir
-mit der Decodierung von I-Bildern. Sobald die Bildrekonstruktion stimmt,
-nutzen wir sie auch im Encoder. Der TS-Muxer kann parallel entstehen.
+codierten Bilder an den Decoder. Für I-Bilder gibt es einen eigenen
+Rust-Decoder. Als Nächstes folgen P-Bilder. Die Bildrekonstruktion
+nutzen wir später auch im Encoder. Der TS-Muxer kann parallel entstehen.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
 (MP@ML) über MPEG-2 Transport Stream**. Es umfasst progressives und
@@ -22,7 +22,7 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M3 · umgesetzt | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
 | M3.1 · umgesetzt | TS-Paketfolgen gemeinsam verarbeiten und den Durchsatz des Demuxers messen | M3 |
 | M4 · umgesetzt | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
-| M5 · als Nächstes | Video decodieren und in GStreamer anzeigen | M4 |
+| M5 · in Arbeit | Video decodieren und in GStreamer anzeigen | M4 |
 | M6 | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
 | M7 | Video- und Audiospuren in TS verpacken | M2 und M3, parallel zu M4–M6 |
 | M8 | Durchgängige Aufnahme und Wiedergabe für MP@ML freigeben | M3–M7 |
@@ -185,16 +185,31 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 
 | Schritt | Implementierung | Nachweis |
 | --- | --- | --- |
-| 5a | I-Bilder, variable Codelängen, DC-Prädiktion, Koeffizienten, Scanreihenfolge, inverse Quantisierung, Mismatch Control und IDCT | Bekannte Blöcke und Intra-Sequenzen gegen Sollwerte prüfen |
-| 5b | P-Bilder, Bewegungsvektoren, Halbpixelinterpolation, übersprungene Makroblöcke und Referenzbilder | Bewegte Motive und Bildränder ohne zunehmende Abweichungen rekonstruieren |
+| 5a · umgesetzt | I-Bilder, variable Codelängen, DC-Prädiktion, Koeffizienten, Scanreihenfolge, inverse Quantisierung, Mismatch Control und IDCT | Bekannte Blöcke und Intra-Sequenzen gegen Sollwerte prüfen |
+| 5b · als Nächstes | P-Bilder, Bewegungsvektoren, Halbpixelinterpolation, übersprungene Makroblöcke und Referenzbilder | Bewegte Motive und Bildränder ohne zunehmende Abweichungen rekonstruieren |
 | 5c | B-Bilder, bidirektionale Prädiktion, offene und geschlossene GOPs, verzögerte Ausgabe | Bildzahl, Präsentationsreihenfolge und letzte gepufferte Referenz nach Streamende prüfen |
 | 5d | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
 
-Den Speicher für Bildflächen von Anfang an mit getrennten Zeilenabständen,
-sichtbaren Abmessungen und Halbbildern planen. Ab 5a über
+**Stand von M5a**
+
+Der [Intra-Decoder](src/video/intra.rs) verwendet einen wiederverwendbaren
+Bildpuffer mit getrennten Zeilenabständen und sichtbaren Abmessungen für
+Y, Cb und Cr. Die [VLCs](src/video/intra/vlc.rs) und die
+[Blockrekonstruktion](src/video/intra/transform.rs) folgen H.262, Kapitel 6
+und 7 und den Anhängen A und B. Unterstützt sind nicht skalierbare
+4:2:0-Vollbilder mit geraden Abmessungen bis 720 × 576, einschließlich
+Field-DCT innerhalb eines Vollbilds. Einzelne Halbbilder folgen mit M5d.
+
+[`rsmpeg2videodec`](gstreamer/src/decoder.rs) gibt I420 über
 [`GstVideoDecoder`](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
-Rohbilder ausgeben. Nach Flush oder fehlenden Referenzen kontrolliert
-wieder einsteigen. Das Verhalten bei beschädigten Bildern dokumentieren.
+aus. Es verwirft beschädigte Bilder sowie P- und B-Bilder. Nach einem
+Flush braucht es erneut einen Sequenzheader. Die [Kerntests](tests/intra.rs)
+prüfen unter anderem DC-Prädiktion, Matrixwechsel, fehlende Makroblöcke
+und Wiederanlauf. Die [Referenztests](gstreamer/tests/reference.rs)
+vergleichen drei Intra-Transportströme und einen Auflösungswechsel mit
+libav. Die Zeitstempel der 36 Bilder aus TS stimmen überein. Alle
+geprüften Samplewerte weichen höchstens um eine Stufe ab. Diese lokale
+Regressionsgrenze ist kein allgemeiner Konformitätsnachweis.
 
 **Abnahme für M5**
 

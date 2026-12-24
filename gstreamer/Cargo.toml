@@ -2,7 +2,8 @@
 name = "gst-plugin-mpeg2rs"
 version = "0.1.0"
 edition = "2024"
-description = "GStreamer MPEG-TS demultiplexer and MPEG-2 video parser using the mpeg2 Rust library"
+description = "GStreamer MPEG-TS demultiplexer, MPEG-2 video parser and intra decoder in Rust"
+repository = "https://github.com/Streetblock/mpeg2-rs"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -14,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 mpeg2 = { path = "..", features = ["alloc"] }
 gst = { package = "gstreamer", version = "0.25", features = ["v1_20"] }
 gst-base = { package = "gstreamer-base", version = "0.25", features = ["v1_20"] }
+gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_20"] }
 
 [dev-dependencies]
 gst-check = { package = "gstreamer-check", version = "0.25", features = ["v1_20"] }

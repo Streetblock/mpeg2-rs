@@ -296,7 +296,70 @@ Laufzeitbibliotheken. Der Test umfasst weder TS-Demuxing noch Decodierung.
 Die Elementarstromdateien enthalten keine PES-Zeitstempel. Diese prüft der
 [separate Decodertest](../gstreamer/tests/reference.rs).
 
+### Wo zwischen Parser und Dateipipeline Zeit anfällt
+
+Der [Stufenvergleich](parser_stages.py) verwendet dieselben Elementarströme
+und dieselbe erzwungene Push-Richtung wie M4 (`3f4d156`). Eine
+Kontrollpipeline lässt den Parser weg und reicht Eingabepuffer durch.
+Der [GstHarness-Test](examples/parser_harness.rs) übergibt vorab gefüllte
+Puffer aus dem Speicher direkt an das Element. Er misst die Übergabe bis
+einschließlich EOS. Jede Messung prüft die Ausgabebytes vorab.
+
+| Median bei 16 KiB, MiB/s | A | B |
+| --- | ---: | ---: |
+| Rust-Kern auf zusammenhängender Eingabe | 7.568 | 2.846 |
+| GstHarness mit `identity` | 27.115 | 28.629 |
+| GstHarness mit `rsmpeg2videoparse` | 3.044 | 1.768 |
+| GstHarness mit `mpegvideoparse` | 2.676 | 1.453 |
+| Dateipipeline ohne Parser | 4.022 | 3.848 |
+| Dateipipeline mit `rsmpeg2videoparse` | 1.942 | 1.324 |
+| Dateipipeline mit `mpegvideoparse` | 1.789 | 1.132 |
+
+Für A braucht der Kern rund 5,7 ms. Im Harness vergehen 14,1 ms und
+in der Dateipipeline 22,1 ms. Die Dateipipeline allein benötigt bei warmem
+Cache 10,7 ms für Quelle, Puffer, Weitergabe und Senke. Diese Zeiten sind
+nicht additiv. Die Zahl der Ausgabepuffer, ihre Lebensdauer und die
+Speicherzugriffe unterscheiden sich zwischen den Messungen.
+
+Ein Callgrind-Lauf für A mit 16 KiB zeigte 133,0 Mio. der 325,1 Mio.
+Instruktionen unter `gst_adapter_get_buffer`, darunter Aufrufe von
+`gst_buffer_extract`. Auf `Parser::parse` entfielen 91,4 Mio. Instruktionen.
+Das sind inklusive Instruktionszahlen samt Prozessstart. Sie erlauben
+keine direkte Aufteilung der Laufzeit.
+
+Eine separate Messung gibt beiden Parsern benachbarte Ausschnitte
+derselben Speicherregion. Bei 16 KiB zeigte kein Ausgabebild direkt
+auf seine ursprüngliche Adresse. Bei 64 KiB waren es bei beiden Parsern
+816 von 1.500 bzw. 464 von 750 Bildern. Die Dateipipeline mit dem Rust-Parser
+erreichte bei 64 KiB 2.558 bzw. 1.553 MiB/s, bei 1.316 Bytes nur 374 bzw.
+361 MiB/s. Die Ergebnisse sprechen für größere Puffer bei Dateien und
+für die Vermeidung wiederholter Zusammenführungen. Der Einfluss auf
+Live-Latenz und auf den TS-Demuxer mit PES-Puffern bleibt getrennt zu prüfen.
+
 ## Videodecoder
+
+### M5a mit ausschließlich I-Bildern
+
+Der [Decodertest](examples/video.rs) vergleicht 150 I-Bilder mit
+Bildrauschen bei 352 × 288 und 25 Hz. Dieser eigene Teststrom umfasst
+6.068.727 Bytes. Der Median stammt aus sieben Durchläufen auf CPU 6.
+Für die Prüfung vor dem Zeitfenster wurden alle 22.809.600 I420-Werte
+mit der Ausgabe von libav verglichen.
+
+| Decoder | Bilder/s | Größte absolute Abweichung | PSNR | Prozess-RSS, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| libav über GstHarness | 1.758 | 0 | Referenz | 64.540 |
+| mpeg2, Rust-Kern | 1.256 | 1 | 67,64 dB | 16.904 |
+| filmcraft-mpeg2v | 812 | 1 | 67,64 dB | 17.032 |
+| oxideav-mpeg12video | 457 | 1 | 68,64 dB | 18.172 |
+
+Der Rust-Kern wich bei 1,12 % der Samples um eine Stufe ab. RSS umfasst
+den gesamten Prozess einschließlich Eingabe, Bibliotheken und bei libav
+zusätzlich der vorab aufgebauten GStreamer-Puffer. Der Vergleich misst
+die jeweiligen Ausgabewege auf Intra-Daten. Er sagt nichts über die
+Geschwindigkeit der noch ausstehenden P- und B-Bild-Decodierung aus.
+
+### Vollständige Decoder mit gemischten Bildtypen
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen
 Bildeinheiten, je einem Thread und fünf Läufen ohne Dateizugriff oder
@@ -319,7 +382,7 @@ Profile, Halbbilder und Mehrkernbetrieb sind eigene Messungen nötig.
 
 Im Projektstamm unter Linux mit Rust, GStreamer samt Entwicklungsdateien,
 GstCheck, libav, den üblichen GStreamer-Plugins und Python mit PyGObject.
-Die folgenden Befehle verwenden CPU 2. Die generierten Daten bleiben im
+Die folgenden Befehle verwenden CPU 2 und für M5a CPU 6. Die generierten Daten bleiben im
 angezeigten temporären Verzeichnis. Andere Encoder-Versionen können
 abweichende Bitströme erzeugen.
 
@@ -347,14 +410,28 @@ for clip in a b; do
   taskset -c 2 "$bin/examples/push" "$work/$clip.ts"
   MPEG2_VIDEO_SAMPLE="$work/$clip.m2v" taskset -c 2 cargo bench --locked --bench video
   taskset -c 2 python3 benchmarks/pipelines.py --video "$work/$clip.m2v"
+  taskset -c 2 python3 benchmarks/parser_stages.py "$work/$clip.m2v"
   taskset -c 2 python3 benchmarks/variants.py --video-rss "$work/$clip.m2v" target/release
 done
+taskset -c 2 "$bin/examples/parser_harness" "$work/a.m2v" "$work/b.m2v"
 taskset -c 2 python3 benchmarks/pipelines.py "$work/a.ts"
 gst-launch-1.0 -q filesrc location="$work/a.m2v" ! mpegvideoparse ! \
   avdec_mpeg2video max-threads=1 ! video/x-raw,format=I420 ! \
   filesink location="$work/ref.yuv"
 for decoder in avdec filmcraft oxideav; do
   taskset -c 2 "$bin/examples/video" "$decoder" "$work/a.m2v" "$work/ref.yuv" 5
+done
+
+gst-launch-1.0 -q videotestsrc num-buffers=150 pattern=snow ! \
+  video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
+  avenc_mpeg2video bitrate=8000000 max-bframes=0 gop-size=1 ! \
+  filesink location="$work/intra.m2v"
+gst-launch-1.0 -q filesrc location="$work/intra.m2v" ! mpegvideoparse ! \
+  avdec_mpeg2video max-threads=1 ! video/x-raw,format=I420 ! \
+  filesink location="$work/intra.yuv"
+for decoder in mpeg2 avdec filmcraft oxideav; do
+  /usr/bin/time -f 'peak_rss_kib=%M' taskset -c 6 "$bin/examples/video" \
+    "$decoder" "$work/intra.m2v" "$work/intra.yuv" 7
 done
 ```
 

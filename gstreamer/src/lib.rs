@@ -1,6 +1,7 @@
-//! GStreamer adapters for the transport demultiplexer and MPEG-2 video parser.
+//! GStreamer adapters for MPEG-TS demultiplexing, video parsing and I-picture decoding.
 #![forbid(unsafe_code)]
 
+mod decoder;
 mod element;
 mod output;
 mod timeline;
@@ -19,6 +20,12 @@ glib::wrapper! {
         @extends gst_base::BaseParse, gst::Element, gst::Object;
 }
 
+glib::wrapper! {
+    /// MPEG-2 intra-picture decoder producing planar I420 video.
+    pub struct VideoDec(ObjectSubclass<decoder::VideoDec>)
+        @extends gst_video::VideoDecoder, gst::Element, gst::Object;
+}
+
 fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     // Keep auto-plugging opt-in until the adapter has broader stream coverage.
     gst::Element::register(
@@ -32,6 +39,12 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
         "rsmpeg2videoparse",
         gst::Rank::NONE,
         VideoParse::static_type(),
+    )?;
+    gst::Element::register(
+        Some(plugin),
+        "rsmpeg2videodec",
+        gst::Rank::NONE,
+        VideoDec::static_type(),
     )
 }
 

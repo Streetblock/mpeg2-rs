@@ -167,72 +167,45 @@ fn output_caps(seq: Sequence, rate: Fraction) -> gst::Caps {
         }
     }
     if let Some(c) = seq.color {
-        caps = caps.field("colorimetry", colorimetry(c));
+        caps = caps.field("colorimetry", colorimetry(c).to_string());
     }
     caps.build()
 }
 
-// Convert H.262 Tables 6-7..6-9 to GstVideoColorimetry's limited-range
-// range:matrix:transfer:primaries string. Unspecified components stay unknown.
-fn colorimetry(c: Color) -> String {
-    match (c.primaries, c.transfer, c.matrix) {
-        (1, 1, 1) => return "bt709".into(),
-        (6, 6, 6) => return "bt601".into(),
-        _ => {}
-    }
-    let primaries = match c.primaries {
-        1 => 1,
-        4..=9 => c.primaries - 2,
-        _ => 0,
+// H.262 Tables 6-7..6-9 use the ISO colour description codes.
+pub(super) fn colorimetry(c: Color) -> gst_video::VideoColorimetry {
+    use gst_video::{
+        VideoColorMatrix, VideoColorPrimaries, VideoColorRange, VideoTransferFunction,
     };
-    let transfer = match c.transfer {
-        1 => 5,
-        4 => 4,
-        5 => 8,
-        6 => 16,
-        7 => 6,
-        8 => 1,
-        14 => 13,
-        15 => 11,
-        _ => 0,
-    };
-    let matrix = match c.matrix {
-        1 => 3,
-        4 => 2,
-        5 | 6 => 4,
-        7 => 5,
-        9 => 6,
-        _ => 0,
-    };
-    format!("2:{matrix}:{transfer}:{primaries}")
+    gst_video::VideoColorimetry::new(
+        VideoColorRange::Range16_235,
+        VideoColorMatrix::from_iso(c.matrix.into()),
+        VideoTransferFunction::from_iso(c.transfer.into()),
+        VideoColorPrimaries::from_iso(c.primaries.into()),
+    )
+}
+
+pub(super) fn set_field_flags(buffer: &mut gst::BufferRef, pic: mpeg2::video::Picture) {
+    use gst_video::{VideoBufferFlags as Flags, prelude::VideoBufferExt};
+    let field = pic.picture_structure != 3;
+    let mut flags = Flags::empty();
+    flags.set(Flags::INTERLACED, !pic.progressive_frame);
+    flags.set(
+        Flags::TFF,
+        pic.picture_structure == 1 || (!field && pic.top_field_first),
+    );
+    flags.set(Flags::RFF, pic.repeat_first_field);
+    flags.set(Flags::ONEFIELD, field);
+    buffer.unset_video_flags(Flags::INTERLACED | Flags::TFF | Flags::RFF | Flags::ONEFIELD);
+    buffer.set_video_flags(flags);
 }
 
 fn set_picture_metadata(buffer: &mut gst::BufferRef, unit: AccessUnit) {
-    // GstVideoBufferFlags are media-specific bits above GST_BUFFER_FLAG_LAST.
-    // These are also defined for encoded data in the GStreamer video-frame API.
-    const INTERLACED: u32 = gst::ffi::GST_BUFFER_FLAG_LAST;
-    const TFF: u32 = INTERLACED << 1;
-    const RFF: u32 = INTERLACED << 2;
-    const ONEFIELD: u32 = INTERLACED << 3;
     let pic = unit.picture;
     let field = pic.picture_structure != 3;
-    let mut flags = 0;
-    if !pic.progressive_frame {
-        flags |= INTERLACED;
-    }
-    if pic.picture_structure == 1 || (!field && pic.top_field_first) {
-        flags |= TFF;
-    }
-    if pic.repeat_first_field {
-        flags |= RFF;
-    }
-    if field {
-        flags |= ONEFIELD;
-    }
-    buffer.unset_flags(
-        BufferFlags::DELTA_UNIT | BufferFlags::from_bits_retain(INTERLACED | TFF | RFF | ONEFIELD),
-    );
-    buffer.set_flags(BufferFlags::MARKER | BufferFlags::from_bits_retain(flags));
+    set_field_flags(buffer, pic);
+    buffer.unset_flags(BufferFlags::DELTA_UNIT);
+    buffer.set_flags(BufferFlags::MARKER);
     if pic.coding_type != 1 {
         buffer.set_flags(BufferFlags::DELTA_UNIT);
     }

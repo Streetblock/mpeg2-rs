@@ -1,0 +1,253 @@
+//! H.262 §§7.3–7.5 and Annex A. All blocks and matrices use row-major order.
+
+// Inverse permutations of Figures 7-2 and 7-3, indexed by stream position.
+// Matrix downloads always use ZIGZAG, even for an alternate-scan picture.
+#[rustfmt::skip]
+pub(super) const ZIGZAG: [usize; 64] = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+#[rustfmt::skip]
+pub(super) const ALTERNATE: [usize; 64] = [
+     0,  8, 16, 24,  1,  9,  2, 10,
+    17, 25, 32, 40, 48, 56, 57, 49,
+    41, 33, 26, 18,  3, 11,  4, 12,
+    19, 27, 34, 42, 50, 58, 35, 43,
+    51, 59, 20, 28,  5, 13,  6, 14,
+    21, 29, 36, 44, 52, 60, 37, 45,
+    53, 61, 22, 30,  7, 15, 23, 31,
+    38, 46, 54, 62, 39, 47, 55, 63,
+];
+
+// H.262 §6.3.11. For 4:2:0, the intra matrix is shared by all three planes.
+#[rustfmt::skip]
+pub(super) const DEFAULT_INTRA: [u8; 64] = [
+     8, 16, 19, 22, 26, 27, 29, 34,
+    16, 16, 22, 24, 27, 29, 34, 37,
+    19, 22, 26, 27, 29, 34, 34, 38,
+    22, 22, 26, 27, 29, 34, 37, 40,
+    22, 26, 27, 29, 32, 35, 40, 48,
+    26, 27, 29, 32, 35, 40, 48, 58,
+    26, 27, 29, 34, 38, 46, 56, 69,
+    27, 29, 35, 38, 46, 56, 69, 83,
+];
+
+/// H.262 Table 7-6. The caller has validated the five-bit code as nonzero.
+pub(super) fn quantiser_scale(code: u8, nonlinear: bool) -> i32 {
+    const NONLINEAR: [i32; 32] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56,
+        64, 72, 80, 88, 96, 104, 112,
+    ];
+    if nonlinear {
+        NONLINEAR[usize::from(code)]
+    } else {
+        2 * i32::from(code)
+    }
+}
+
+/// Convert the predicted DC value and signed levels to intra samples.
+/// The input block is scratch space for the reconstructed coefficients.
+pub(super) fn reconstruct(
+    block: &mut [i32; 64],
+    matrix: &[u8; 64],
+    scale: i32,
+    dc_precision: u8,
+) -> [u8; 64] {
+    let dc = block[0]
+        .saturating_mul(8 >> dc_precision)
+        .clamp(-2048, 2047);
+    block[0] = dc;
+    if dc & 7 == 0 && block[1..].iter().all(|&level| level == 0) {
+        // Mismatch adds less than a quarter sample at every position.
+        // An integer DC output therefore rounds to a flat block.
+        block[63] = 1;
+        return [(dc / 8).clamp(0, 255) as u8; 64];
+    }
+
+    // H.262 §7.4.2.3 with k = 0. Signed division truncates towards zero.
+    // 12-bit levels, 8-bit weights and scale <= 112 fit in i32.
+    let mut parity = dc;
+    for (level, &weight) in block[1..].iter_mut().zip(&matrix[1..]) {
+        *level = (*level * i32::from(weight) * scale / 16).clamp(-2048, 2047);
+        parity ^= *level;
+    }
+    // Mismatch control follows saturation and makes the sum odd (§7.4.4).
+    block[63] ^= 1 ^ (parity & 1);
+    idct(block)
+}
+
+// One axis of Annex A's separable IDCT. Constants are
+// round(2^23 * cos(k * pi / 16) / 2), k = 1..7. The DC multiplier
+// equals C4. Reflection about the centre changes only the odd terms.
+#[inline]
+fn axis([a, b, c, d, e, f, g, h]: [i64; 8]) -> [i64; 8] {
+    const C1: i64 = 4_113_712;
+    const C2: i64 = 3_875_032;
+    const C3: i64 = 3_487_436;
+    const C4: i64 = 2_965_821;
+    const C5: i64 = 2_330_230;
+    const C6: i64 = 1_605_091;
+    const C7: i64 = 818_268;
+
+    let sum = (a + e) * C4;
+    let diff = (a - e) * C4;
+    let u = c * C2 + g * C6;
+    let v = c * C6 - g * C2;
+    let p = b * C1 + d * C3 + f * C5 + h * C7;
+    let q = b * C3 - d * C7 - f * C1 - h * C5;
+    let r = b * C5 - d * C1 + f * C7 + h * C3;
+    let s = b * C7 - d * C5 + f * C3 - h * C1;
+
+    [
+        sum + u + p,
+        diff + v + q,
+        diff - v + r,
+        sum - u + s,
+        sum - u - s,
+        diff - v - r,
+        diff + v - q,
+        sum + u - p,
+    ]
+}
+
+fn idct(block: &[i32; 64]) -> [u8; 64] {
+    // Each axis sums eight products with multipliers below 2^22.
+    // Magnitudes after both axes stay below 2048 * (8 * 2^22)^2 = 2^61.
+    let mut rows = [[0_i64; 8]; 8];
+    for (out, row) in rows.iter_mut().zip(block.as_chunks::<8>().0) {
+        *out = axis(row.map(i64::from));
+    }
+    let mut samples = [0; 64];
+    for x in 0..8 {
+        let column = axis(core::array::from_fn(|y| rows[y][x]));
+        for (y, value) in column.into_iter().enumerate() {
+            // Round once after both passes. Negative values clip to zero
+            // for intra output, including negative half-integers.
+            samples[y * 8 + x] = ((value + (1 << 45)) >> 46).clamp(0, 255) as u8;
+        }
+    }
+    samples
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use core::f64::consts::{FRAC_1_SQRT_2, PI};
+
+    #[test]
+    fn scan_orders_and_scale_breakpoints() {
+        for mut order in [ZIGZAG, ALTERNATE] {
+            order.sort_unstable();
+            assert_eq!(order, core::array::from_fn(|i| i));
+        }
+        assert_eq!(&ZIGZAG[..6], &[0, 1, 8, 16, 9, 2]);
+        assert_eq!(&ALTERNATE[..6], &[0, 8, 16, 24, 1, 9]);
+        for (code, nonlinear) in [
+            (1, 1),
+            (8, 8),
+            (9, 10),
+            (16, 24),
+            (17, 28),
+            (24, 56),
+            (25, 64),
+            (31, 112),
+        ] {
+            assert_eq!(quantiser_scale(code, false), 2 * i32::from(code));
+            assert_eq!(quantiser_scale(code, true), nonlinear);
+        }
+    }
+
+    #[test]
+    fn dc_precision_and_flat_blocks() {
+        for precision in 0..=3 {
+            for value in 0..=255 {
+                let mut block = [0; 64];
+                block[0] = value << precision;
+                let samples = reconstruct(&mut block, &DEFAULT_INTRA, 112, precision);
+                assert_eq!(samples, [value as u8; 64]);
+                assert_eq!((block[0], block[63]), (value * 8, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn signed_division_saturation_then_mismatch() {
+        let mut block = [0; 64];
+        block[..4].copy_from_slice(&[128, 1, -1, 3]);
+        block[63] = -3;
+        reconstruct(&mut block, &[31; 64], 1, 0);
+        assert_eq!(&block[..4], &[1024, 1, -1, 5]);
+        assert_eq!(block[63], -6); // -5 before even-sum correction.
+        block.fill(0);
+        block[1] = 2047;
+        block[2] = -2047;
+        reconstruct(&mut block, &[255; 64], 112, 0);
+        assert_eq!((block[1], block[2], block[63]), (2047, -2048, 0));
+    }
+
+    #[test]
+    fn a_single_horizontal_frequency_changes_only_columns() {
+        let mut block = [0; 64];
+        block[0] = 1024;
+        block[1] = 64;
+        for &row in idct(&block).as_chunks::<8>().0 {
+            assert_eq!(row, [139, 137, 134, 130, 126, 122, 119, 117]);
+        }
+    }
+
+    fn basis(x: usize, k: usize) -> f64 {
+        if k == 0 {
+            FRAC_1_SQRT_2 / 2.0
+        } else {
+            (PI * ((2 * x + 1) * k) as f64 / 16.0).cos() / 2.0
+        }
+    }
+
+    #[test]
+    fn annex_a_dc_and_mismatch_family() {
+        // All 4096 Annex A.1 item 4 blocks, after intra sample clipping.
+        let last = core::array::from_fn::<_, 8, _>(|x| basis(x, 7));
+        for dc in -2048..=2047 {
+            let mut block = [0; 64];
+            block[0] = dc;
+            block[63] = (dc & 1) ^ 1;
+            for (i, sample) in idct(&block).into_iter().enumerate() {
+                let exact = f64::from(dc) / 8.0 + f64::from(block[63]) * last[i / 8] * last[i % 8];
+                assert!(sample.abs_diff(exact.round() as u8) <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_point_matches_direct_two_dimensional_cosine_sum() {
+        let table: [[f64; 8]; 8] = core::array::from_fn(|x| core::array::from_fn(|k| basis(x, k)));
+        let mut seed = 0x6138_1827_u32;
+        for range in [8, 128, 2048] {
+            for _ in 0..32 {
+                let mut block = core::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed % (2 * range)) as i32 - range as i32
+                });
+                block[0] = 1024;
+                for (i, sample) in idct(&block).into_iter().enumerate() {
+                    let mut sum = 0.0;
+                    for (j, &coef) in block.iter().enumerate() {
+                        sum += f64::from(coef) * table[i / 8][j / 8] * table[i % 8][j % 8];
+                    }
+                    assert!(sample.abs_diff(sum.round() as u8) <= 1);
+                }
+            }
+        }
+    }
+}

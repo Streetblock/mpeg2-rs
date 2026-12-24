@@ -1,5 +1,6 @@
 //! Native single-thread comparison. Input, AU splitting and verification are
 //! outside the timing window. All decoders receive the same access units.
+//! The mpeg2 mode requires a stream containing only I-pictures.
 #![forbid(unsafe_code)]
 use std::{
     fs::File,
@@ -30,6 +31,29 @@ fn decode(
 ) -> Counts {
     let mut counts = Counts::default();
     match mode {
+        "mpeg2" => {
+            let mut decoder = mpeg2::video::IntraDecoder::new();
+            for (i, range) in units.iter().enumerate() {
+                let frame = decoder
+                    .decode(&es[range.clone()])
+                    .unwrap_or_else(|e| panic!("AU {i} (I-pictures only): {e}"));
+                // Both dimensions are macroblock-aligned. Check each plane
+                // before comparing its backing buffer directly as I420.
+                for (plane, width, height) in [
+                    (frame.y, W, H),
+                    (frame.cb, W / 2, H / 2),
+                    (frame.cr, W / 2, H / 2),
+                ] {
+                    assert_eq!(
+                        (plane.width(), plane.height(), plane.stride()),
+                        (width, height, width)
+                    );
+                    assert_eq!(plane.data().len(), width * height);
+                }
+                emit(frame.y.data(), frame.cb.data(), frame.cr.data());
+                counts.frames += 1;
+            }
+        }
         "filmcraft" => {
             let mut decoder = filmcraft_mpeg2v::Decoder::new();
             decoder.set_threads(false);
@@ -103,7 +127,7 @@ fn decode(
                 }
             }
         }
-        _ => panic!("expected filmcraft, oxideav or avdec"),
+        _ => panic!("expected mpeg2, filmcraft, oxideav or avdec"),
     }
     counts
 }

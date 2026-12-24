@@ -3,8 +3,9 @@
 `mpeg2` is a `no_std` Rust library for MPEG-2 transport streams and video. Read a
 single frame with `Packet` or recover packet boundaries in a byte stream
 with `Synchronizer`. Enable `alloc` to select a program and extract its
-elementary streams with `Demuxer`. Frame an elementary video stream with
-`video::Parser` without enabling any features. The workspace also provides a
+elementary streams with `Demuxer`, or to decode I-pictures with
+`video::IntraDecoder`. Framing an elementary video stream with
+`video::Parser` requires no features. The workspace also provides a
 [GStreamer plugin](#gstreamer-plugin). This project is independent of the MPEG group.
 
 | Input frame | Returned bytes |
@@ -132,17 +133,50 @@ and at least one slice with a valid header and payload bits. Corruption
 inside macroblocks, including truncation mid-block, requires a decoder to
 detect. Scalable sequences are rejected.
 
+## Decode I-pictures
+
+Enable `alloc` for [`video::IntraDecoder`](src/video/intra.rs). It accepts
+one complete coded picture per call, with sequence headers in the stream.
+The first implementation supports non-scalable 4:2:0 I-frame pictures with
+even dimensions up to 720 × 576. It handles frame and field DCT within a
+frame. Separate field pictures remain unsupported.
+
+```rust
+use mpeg2::video::{DecodeError, IntraDecoder};
+
+fn consume(decoder: &mut IntraDecoder, coded: &[u8]) -> Result<(), DecodeError> {
+    let frame = decoder.decode(coded)?;
+    for plane in [frame.y, frame.cb, frame.cr] {
+        for row in plane.rows() {
+            assert_eq!(row.len(), plane.width());
+        }
+    }
+    Ok(())
+}
+```
+
+Feed every picture in decoding order. P and B pictures return
+`DecodeError::NotIntra` after applying any matrix updates. The next complete
+I-picture can be decoded independently. Invalid headers require a new
+sequence. Call `reset` after a seek or input discontinuity. A failed
+picture never returns partial pixels. The returned planes borrow a single
+reusable allocation of at most 622,080 sample bytes. Each plane has its
+own stride and visible dimensions. Use `rows()` for packed output or
+`data()` for the underlying macroblock-padded storage.
+
 ## GStreamer plugin
 
 The separate `gst-plugin-mpeg2rs` package builds the `mpeg2rs` plugin. Its
 `rsmpeg2tsdemux` element uses the Rust synchronizer and demuxer.
-`rsmpeg2videoparse` uses the Rust video parser. Both elements have rank
+`rsmpeg2videoparse` uses the Rust video parser and `rsmpeg2videodec`
+reconstructs I-pictures. All three elements have rank
 NONE, so applications can select them explicitly without changing playback in
 other pipelines. The default workspace member is the standalone library.
 
 From a source checkout on Linux, install pkg-config and the development
-files for GStreamer 1.20 or newer, including GstBase and GLib. For example, on Ubuntu
-the development packages include `libgstreamer1.0-dev` and `libglib2.0-dev`.
+files for GStreamer 1.20 or newer, including GstBase, GstVideo and GLib.
+On Ubuntu these include `libgstreamer1.0-dev`,
+`libgstreamer-plugins-base1.0-dev` and `libglib2.0-dev`.
 Use the [Rust bindings setup guide](https://docs.rs/gstreamer/0.25.4/gstreamer/#installation)
 for other platforms. The following example decodes a recording with an
 MPEG-2 video track using the two Rust elements and the installed libav decoder.
@@ -152,11 +186,27 @@ cargo build --locked -p gst-plugin-mpeg2rs --release
 export GST_PLUGIN_PATH_1_0="$PWD/target/release${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}"
 gst-inspect-1.0 rsmpeg2tsdemux
 gst-inspect-1.0 rsmpeg2videoparse
+gst-inspect-1.0 rsmpeg2videodec
 gst-launch-1.0 filesrc location=recording.ts ! rsmpeg2tsdemux ! \
   rsmpeg2videoparse ! avdec_mpeg2video ! fakesink
 ```
 
-The video element uses [GstBaseParse](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
+For an intra-only stream use the Rust decoder. This example generates
+25 I-pictures and decodes them to planar I420. The installed libav plugin
+provides the encoder.
+
+```sh
+gst-launch-1.0 -q videotestsrc num-buffers=25 pattern=ball ! \
+  video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
+  avenc_mpeg2video max-bframes=0 gop-size=1 ! rsmpeg2videoparse ! \
+  rsmpeg2videodec ! video/x-raw,format=I420 ! fakesink sync=false
+```
+
+The decoder uses [GstVideoDecoder](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
+and accepts `parsed=true`. It drops P and B pictures and damaged or
+unsupported pictures. Use a full decoder for ordinary mixed GOPs.
+
+The parser uses [GstBaseParse](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
 for buffering and draining. It outputs `video/mpeg, mpegversion=2,
 systemstream=false, parsed=true` with one coded picture per buffer.
 It updates caps on sequence changes, including dimensions, frame rate,
@@ -218,7 +268,7 @@ comparison separately.
 ```sh
 cargo test --locked
 cargo test --locked --all-features
-MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video
+MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra
 cargo test --locked --features alloc --test gstreamer -- --ignored
 ```
 
@@ -300,14 +350,16 @@ demuxer for GStreamer. It covers MPEG-2 video parsing, decoding and encoding
 The library currently extracts a selected program's PES payloads. Some
 section-based stream types are passed through as raw TS payloads. Scrambled
 payloads are reported and discarded. The Rust video parser frames coded
-pictures. Video decoding and encoding still use external elements.
+pictures. The Rust decoder handles I-frame pictures. Motion compensation,
+separate field pictures and video encoding are future work.
 
 ## License
 
 Choose either the [MIT License](LICENSE-MIT) or the
 [Apache License, Version 2.0](LICENSE-APACHE). GStreamer metadata advertises
 the MIT option as `MIT/X11`. The plugin links to the system GStreamer,
-GstBase and GLib libraries. Those libraries, their plugins and the bindings
+GstBase, GstVideo and GLib libraries. Those libraries, their plugins and the bindings
 retain their own licenses. The plugin uses the MIT OR Apache-2.0
-`gstreamer-base` bindings to reuse GStreamer's parser buffering and
-scheduling. `gstreamer-check` is used only in tests.
+`gstreamer-base` and `gstreamer-video` bindings for parser buffering,
+output buffer pools, pixel layouts and negotiation. The library itself
+has no GStreamer dependency. `gstreamer-check` is used only in tests.

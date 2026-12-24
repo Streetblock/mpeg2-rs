@@ -8,6 +8,7 @@ const FRAMES: usize = 25;
 const FRAME_BYTES: usize = 352 * 288 * 3 / 2;
 const ELEMENT: &str = "rsmpeg2tsdemux";
 const PARSER: &str = "rsmpeg2videoparse";
+const DECODER: &str = "rsmpeg2videodec";
 
 struct Fixture {
     dir: PathBuf,
@@ -53,13 +54,24 @@ impl Fixture {
     }
 
     fn decode(&self, source: &str, parser: &str, label: &str, raw_caps: &str) -> Vec<u64> {
+        self.decode_with(source, parser, "avdec_mpeg2video", label, raw_caps)
+    }
+
+    fn decode_with(
+        &self,
+        source: &str,
+        parser: &str,
+        decoder: &str,
+        label: &str,
+        raw_caps: &str,
+    ) -> Vec<u64> {
         // A message per decoded frame associates its presentation timestamp
         // with the exact bytes on disk, even when the decoder reorders B-frames.
         let messages = self.run(
             "gst-launch-1.0",
             &format!(
                 "-m {source} ! {parser} ! video/mpeg,mpegversion=2,parsed=true !
-                avdec_mpeg2video ! {raw_caps} !
+                {decoder} ! {raw_caps} !
                 multifilesink post-messages=true location={label}-%02d.yuv"
             ),
         );
@@ -86,6 +98,28 @@ impl Fixture {
                 "different pixels in {actual} frame {index}"
             );
         }
+    }
+
+    fn compare_intra(&self, source: &str, reference: &str, sizes: &[usize]) -> Vec<u64> {
+        let pts = self.decode_with(source, PARSER, DECODER, DECODER, "video/x-raw,format=I420");
+        assert_eq!(pts.len(), sizes.len());
+        for (index, &size) in sizes.iter().enumerate() {
+            let read = |name| fs::read(self.dir.join(format!("{name}-{index:02}.yuv"))).unwrap();
+            let expected = read(reference);
+            let actual = read(DECODER);
+            assert_eq!(expected.len(), size);
+            assert_eq!(actual.len(), size);
+            // These clips have tightly packed I420. The two integer IDCTs
+            // can round differently. This is a regression bound for these
+            // fixtures, separate from a conformance test.
+            for (offset, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    a.abs_diff(b) <= 1,
+                    "frame {index}, sample {offset}: {a} versus {b}"
+                );
+            }
+        }
+        pts
     }
 
     fn check_seeks(&self, reference: &[u64], parser: &str) {
@@ -137,7 +171,7 @@ impl Fixture {
 #[ignore = "requires the built plugin, GStreamer tools, MPEG-2 plugins and libav"]
 fn compares_decoded_frames_and_presentation_timestamps() {
     let fixture = Fixture::new("video");
-    for name in [ELEMENT, PARSER] {
+    for name in [ELEMENT, PARSER, DECODER] {
         let details = fixture.run("gst-inspect-1.0", name);
         assert!(
             details.contains(fixture.library.to_str().unwrap()),
@@ -210,6 +244,43 @@ fn resolution_change_and_drain_without_sequence_end() {
         );
     }
     fixture.compare_pixels("mpegvideoparse", PARSER, &sizes);
+    fixture.compare_intra(source, PARSER, &sizes);
+}
+
+#[test]
+#[ignore = "requires the built plugin, GStreamer tools, libav, mpegtsmux and mpegvideoparse"]
+fn intra_decoder_matches_libav_pixels_and_timestamps() {
+    let fixture = Fixture::new("intra");
+    for (pattern, w, h, options) in [
+        ("smpte", 720, 576, ""),
+        ("snow", 352, 288, ""),
+        (
+            "ball",
+            352,
+            288,
+            "intra-vlc=true alternate-scan=true non-linear-quant=true qmax=28 dc=2",
+        ),
+    ] {
+        fixture.run(
+            "gst-launch-1.0",
+            &format!(
+                "-q videotestsrc num-buffers=12 pattern={pattern} !
+             video/x-raw,format=I420,width={w},height={h},framerate=25/1 !
+             avenc_mpeg2video bitrate=8000000 max-bframes=0 gop-size=1 {options} !
+             mpegvideoparse ! mpegtsmux ! filesink location=clip.ts"
+            ),
+        );
+        let source = "filesrc location=clip.ts ! rsmpeg2tsdemux";
+        let expected = fixture.decode(source, PARSER, "ref", "video/x-raw,format=I420");
+        assert_eq!(expected.len(), 12);
+        assert!(
+            expected
+                .windows(2)
+                .all(|p| p[0].checked_add(40_000_000) == Some(p[1]))
+        );
+        let actual = fixture.compare_intra(source, "ref", &[w * h * 3 / 2; 12]);
+        assert_eq!(actual, expected, "decoded PTS for {pattern}");
+    }
 }
 
 #[test]
