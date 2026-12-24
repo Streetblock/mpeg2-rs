@@ -1,8 +1,11 @@
-//! Borrowed views of MPEG-2 transport packets (ITU-T H.222.0, section 2.4.3).
+//! Transport packets, PES and program selection (ITU-T H.222.0 §§2.4.3–2.4.4).
 
 use core::fmt;
 
+#[cfg(feature = "alloc")]
+pub mod demux;
 mod fields;
+pub mod pes;
 mod sync;
 pub use fields::*;
 pub use sync::{FrameFormat, SyncEvent, Synchronizer};

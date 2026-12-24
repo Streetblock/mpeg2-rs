@@ -2,16 +2,26 @@
 name = "mpeg2"
 version = "0.1.0"
 edition = "2024"
-description = "Read MPEG-2 transport packets from TS, M2TS and 204-byte frames"
+description = "Parse and demultiplex MPEG-2 transport streams in no_std Rust"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["mpeg2", "mpeg-ts", "m2ts", "transport-stream"]
 categories = ["multimedia::video", "parser-implementations", "no-std", "no-std::no-alloc"]
 include = ["src/**", "examples/**", "benches/**", "tests/**", "README.md", "ROADMAP.md", "LICENSE-APACHE", "LICENSE-MIT"]
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+alloc = []
+
 [dev-dependencies]
 mpeg-ts = "0.12.2"
 mpeg2ts-reader = "0.18.2"
+
+[[example]]
+name = "demux"
+required-features = ["alloc"]
 
 [[bench]]
 name = "pid"
@@ -20,3 +30,8 @@ harness = false
 [[bench]]
 name = "sync"
 harness = false
+
+[[bench]]
+name = "demux"
+harness = false
+required-features = ["alloc"]

@@ -18,8 +18,8 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | --- | --- | --- |
 | M0 · vorhanden | Einzelnes Paket lesen und PID ermitteln | – |
 | M1 · umgesetzt | TS-Pakete in einem beliebig aufgeteilten Datenstrom finden und prüfen | M0 |
-| M2 · als Nächstes | Programme auswählen und Elementarströme mit Zeitstempeln ausgeben | M1 |
-| M3 | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
+| M2 · umgesetzt | Programme auswählen und Elementarströme mit Zeitstempeln ausgeben | M1 |
+| M3 · als Nächstes | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
 | M4 | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
 | M5 | Video decodieren und in GStreamer anzeigen | M4 |
 | M6 | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
@@ -72,23 +72,29 @@ Der Einzelpaketparser bleibt kopierfrei und ohne Heap nutzbar.
 
 ### M2 · Programme, Nutzdaten und Zeit
 
-1. Kontinuität je PID verfolgen. Duplikate, reine Adaptionspakete, Lücken,
+Der [Demuxer](src/ts/demux.rs) nutzt das optionale Feature `alloc`. Er
+verwaltet bis zu 256 Programme und verarbeitet bis zu 64 Spuren eines
+ausgewählten Programms. Der [PES-Assembler](src/ts/pes.rs) ist auch ohne
+Heap einzeln nutzbar. Das [Beispiel](examples/demux.rs) zeigt die Auswahl
+und Extraktion einer Spur.
+
+- [x] Kontinuität je PID verfolgen. Duplikate, reine Adaptionspakete, Lücken,
    signalisierte Sprünge und verschlüsselte Nutzdaten unterscheiden.
-2. PSI-Abschnitte über Paketgrenzen zusammenfügen. Pointer, Länge, CRC,
+- [x] PSI-Abschnitte über Paketgrenzen zusammenfügen. Pointer, Länge, CRC,
    Version und Vollständigkeit prüfen. PAT und PMT auch beim Wechsel eines
    Programms konsistent aktualisieren.
-3. PES-Header und Nutzdaten inkrementell ausgeben, auch bei unbekannter
+- [x] PES-Header und Nutzdaten inkrementell ausgeben, auch bei unbekannter
    PES-Länge. PCR, PTS und DTS getrennt führen. 33-Bit-Überläufe der
    Zeitstempel von echten Sprüngen unterscheiden. Für das letzte PES
    einen expliziten Abschluss vorsehen.
 
 **Abnahme für M2**
 
-In einem Teststrom mit zwei Programmen lässt sich zwischen den jeweiligen
-Video- und Audiospuren umschalten. Nutzdaten je Spur stimmen bytegenau mit den eingespeisten
-Elementarströmen überein. Zeitstempel stimmen nach Umrechnung auf dieselbe
-Zeitbasis. Ein Paketverlust beschädigt keine unbeteiligte Spur. Nach einem
-PMT-Wechsel erscheinen keine Daten mehr auf entfernten Spuren.
+Die [Integrationstests](tests/demux.rs) prüfen zwei Programme mit Video und
+Audio, die bytegenaue Ausgabe, isolierte Paketverluste, Tabellenwechsel und
+den 33-Bit-Überlauf. Nach einem PMT-Wechsel erscheinen keine Daten mehr auf
+entfernten Spuren. Der [GStreamer-Vergleich](tests/gstreamer.rs) prüft
+zusätzlich MPEG-2-Videodaten und Präsentationszeiten gegen `tsdemux`.
 
 ### M3 · Erstes GStreamer-Plugin
 

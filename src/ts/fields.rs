@@ -100,11 +100,16 @@ impl<'a> Packet<'a> {
     ///
     /// Performs the same structural checks as [`Self::adaptation_field`].
     pub fn payload(&self) -> Result<Option<&'a [u8]>, FieldError> {
-        let start = match self.adaptation_field()? {
+        Ok(self.payload_after(self.adaptation_field()?.as_ref()))
+    }
+
+    // Let the demuxer read PCR and payload without parsing the field twice.
+    pub(super) fn payload_after(&self, field: Option<&AdaptationField<'a>>) -> Option<&'a [u8]> {
+        let start = match field {
             Some(field) => 5 + field.as_bytes().len(),
             None => 4,
         };
-        Ok((start < 188).then_some(&self.0[start..]))
+        (start < 188).then_some(&self.0[start..])
     }
 }
 

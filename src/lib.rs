@@ -1,11 +1,16 @@
-//! Borrowed MPEG-2 transport packets without `std`, heap allocation or I/O.
+//! MPEG-2 transport stream parsing and demultiplexing without `std` or I/O.
 //!
 //! Use [`ts::Packet`] when the boundary and size of each input frame are known.
 //! Feed arbitrary chunks to [`ts::Synchronizer`] to locate packet boundaries
-//! in a byte stream. The `pids` example counts packets on standard input.
+//! in a byte stream. [`ts::pes::PesAssembler`] handles split PES headers.
+//! All three work without heap allocation. Enable the `alloc` feature for
+//! program selection and demultiplexing with `ts::demux::Demuxer`.
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
 pub mod ts;
