@@ -628,6 +628,119 @@ Alle drei lieferten 1.500 Bilder. Die Pixelvergleiche umfassen alle
 sich als weitere Referenzen für M4 und M5. Für andere Auflösungen,
 Profile, Halbbilder und Mehrkernbetrieb sind eigene Messungen nötig.
 
+## SD-Wiedergabe unter Last
+
+M5n prüft den vollständigen Wiedergabepfad aus M5m (`1f57fa8`).
+Messungen auf Linux x86-64 mit dem Core i9-13900H und GStreamer 1.28.2.
+Die Tests erstellen ihre Eingaben selbst. Es werden keine ISO-Daten
+benötigt.
+
+### Durchsatz vom Transportstrom bis zum Rohbild
+
+Der [Vergleich](playback.py) erzeugt je Motiv 750 Bilder bei
+720 × 576, 25 Hz und 5 Mbit/s Zielrate, davon 499 B-Bilder. Für das
+Muxen werden die PTS aus `temporal_reference` innerhalb der Bildgruppen
+und die DTS aus der Codierreihenfolge bestimmt. Der bewegte Ball ergab
+2.976.040 TS-Bytes, das SMPTE-Testbild 19.409.496. Vor der Zeitmessung
+lieferten alle drei Varianten dieselbe lückenlose PTS-Folge mit 40 ms
+Bildabstand. In jedem Messlauf müssen 750 Bilder die Senke erreichen.
+
+| Wiedergabekette | Ball, Bilder/s | SMPTE, Bilder/s | Spitzen-RSS Ball / SMPTE |
+| --- | ---: | ---: | ---: |
+| Eigener Demuxer, Parser und Decoder | 5.043 (83) | 2.113 (8) | 40.866 / 41.102 KiB |
+| Eigener Demuxer und Parser mit libav | 5.853 (61) | 2.693 (15) | 78.092 / 78.294 KiB |
+| `tsdemux`, `mpegvideoparse` und libav | 5.796 (62) | 2.695 (23) | 78.550 / 78.846 KiB |
+
+Die Tabelle zeigt Mediane aus zwölf Läufen je Variante und Motiv.
+In Klammern steht die mediane absolute Abweichung in Bildern/s.
+Jede der sechs Reihenfolgen kam zweimal vor. Pro Lauf startete ein
+eigener Prozess auf CPU 6. Die Zeitmessung reicht von `PLAYING` bis
+`EOS` und enthält den Dateizugriff. `filesrc` liefert 16-KiB-Blöcke
+im Push-Modus. `avdec_mpeg2video` verwendet `max-threads=1`. Die
+I420-Ausgabe geht ohne Zeitsynchronisation, Prüfsummen oder Python-
+Rückrufe an `fakesink`. Der Spitzen-RSS aus `VmHWM` umfasst auch
+Python, GStreamer und die jeweils geladenen Bibliotheken.
+
+Der Durchsatz der eigenen Kette lag paarweise beim Ball um 12,6 %
+und beim Testbild um 21,5 % unter der Referenz. Mit libav hinter
+unserem Parser liegen die Werte nahe der Referenz. Eine Optimierung
+sollte deshalb zuerst die Bildrekonstruktion und die Kopie in den
+GStreamer-Ausgabepuffer getrennt messen. Der vorliegende Vergleich
+trennt diese beiden Kosten noch nicht. Bei diesen Motiven erreicht die
+eigene Kette etwa 85- bis 202-fache Echtzeit. Die Messung umfasst
+weder eine Bildschirmausgabe noch Audiodecodierung.
+
+### Live-Quelle, Rückstau und Wiederanlauf
+
+Der [Live-Test](../gstreamer/tests/reference.rs) speist denselben
+Transportstrom in eine Datei und in die laufende Pipeline. Alle 50
+Bilder bei 352 × 288 und 25 Hz stimmen in der eigenen Kette live und
+bei erneuter Wiedergabe bytegenau überein. Die PTS stimmen auch mit
+der Referenzkette überein. Beim Pixelvergleich mit libav gelten je
+Bild und Ebene höchstens drei Stufen Spitzenfehler und 0,10 mittlerer
+absoluter Fehler. Jeder externe Prozess hat ein Zeitlimit von 30 s.
+
+Die [Störungstests](../gstreamer/tests/streams/recovery.rs) prüfen ein
+fehlendes TS-Paket, ein falsches Sync-Byte, das Transportfehlerbit und
+einen beschädigten Makroblock. Von sechs Bildern entfielen in jedem
+Fehlerfall genau das betroffene P-Bild und sein abhängiges Folgebild.
+Der nächste unabhängige Einstieg gelang noch vor dem Transportende.
+Bei einem Flush mit unvollständigem PES, gepuffertem Parserbild und
+verzögertem Decoderbild erschien nach dem Neustart kein altes Bild.
+
+### Dauerlauf und Zeitachsen
+
+Der [Dauerlauf](../gstreamer/tests/endurance.rs) erzeugt fortlaufend
+kurze [I/P/B-Gruppen](../gstreamer/tests/endurance/source.rs) bei
+720 × 576 und 25 Hz. Der Video-PTS beginnt bei 120 ms und steigt um
+40 ms. Auf der Audio-PID folgen nummerierte PES-Marker ab 132 ms im
+Abstand von 24 ms. PCR und Zeitstempel überlaufen kurz nach Beginn.
+Die Prüfung berechnet beide Sollfolgen unabhängig von den übertragenen
+Werten. Sie vergleicht jeden PTS, die Bilddauer, ausgewählte Samples auf
+allen drei Bildebenen und jeden Marker. Ein kurzer Test hält abwechselnd
+einen Abnehmer an, bis die jeweilige Warteschlange mit sechs Video-
+oder zehn Audio-Puffern voll ist. Beide Durchgänge lieferten anschließend
+alle 75 Bilder und 125 Marker.
+
+Im beschleunigten Lauf wurden drei Stunden Medienzeit in 56,156 s
+verarbeitet. Alle 270.000 Bilder und 450.000 Marker trafen mit den
+erwarteten PTS ein. Der Prozess belegte nach 30 s Medienzeit 15.532 KiB,
+am Ende 15.540 KiB. Der höchste Messwert lag ebenfalls bei 15.540 KiB.
+Der Test liest unter Linux alle 30 s Medienzeit `VmRSS` und erlaubt
+nach der ersten Probe höchstens 16 MiB Zuwachs. Kurze Spitzen zwischen
+den Messpunkten erfasst er damit nicht.
+
+Ein separater Lauf mit synchronisierten Senken dauerte 120,121 s für
+120 s Medienzeit. Alle 3.000 Bilder und 5.000 Marker hatten die erwarteten
+PTS. Die größte absolute Differenz zwischen der laufenden Pipeline-Uhr bei
+der Übergabe und dem PTS betrug für Video 8,077 ms und für die Marker
+7,813 ms. Das sind zwei getrennte Maxima, aus denen sich der zeitliche
+Abstand zwischen Ton und Bild bei der Wiedergabe nicht ableiten lässt.
+Die Marker prüfen die Synchronität auf Transportebene. Die Wiedergabe
+einer decodierten Audiospur über mehrere Stunden bleibt offen.
+
+### M5n wiederholen
+
+Die kurzen Rückstau- und Störungstests laufen im Workspace. Der
+Live-Vergleich benötigt die externen GStreamer-Werkzeuge und Plugins
+aus der [README](../README.md#gstreamer-plugin). Für den Durchsatztest
+braucht man zusätzlich Python mit PyGObject, die GStreamer-Typbibliothek
+und `taskset`. CPU 6 durch einen verfügbaren logischen Prozessor ersetzen.
+
+```sh
+cargo build --locked --release -p gst-plugin-mpeg2rs
+cargo test --locked -p gst-plugin-mpeg2rs --test streams --test endurance
+cargo test --locked --release -p gst-plugin-mpeg2rs --test reference live_input -- --ignored
+GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c 6 /usr/bin/python3 benchmarks/playback.py
+MPEG2_PLAYBACK_SECONDS=10800 cargo test --locked --release -p gst-plugin-mpeg2rs --test endurance sustained_sd_playback -- --exact --ignored --nocapture
+MPEG2_PLAYBACK_SECONDS=120 MPEG2_PLAYBACK_SYNC=1 cargo test --locked --release -p gst-plugin-mpeg2rs --test endurance sustained_sd_playback -- --exact --ignored --nocapture
+```
+
+`MPEG2_PLAYBACK_SECONDS` ist ein Vielfaches von drei zwischen 3 und
+86.400, Vorgabe 60. `MPEG2_PLAYBACK_SYNC=1` synchronisiert beide
+Senken mit der Pipeline-Uhr. Für drei Stunden in Echtzeit kann die
+Dauer auch im letzten Befehl auf 10.800 Sekunden gesetzt werden.
+
 ## Wiederholen
 
 Im Projektstamm unter Linux mit Rust, GStreamer samt Entwicklungsdateien,

@@ -723,7 +723,9 @@ hing das Ergebnis vom Zeitintervall am Anfang ab.
   für `f_code`, horizontale und vertikale Bewegung sowie die Anzeigereihenfolge.
   Alle sichtbaren Samples stimmten im zusätzlichen libav-Lauf exakt überein.
 - Die [Headerprüfung](examples/mpml/headers.rs) prüft ausgewählte Grenzen
-  der Signalisierung. Ein Dauerlasttest steht noch aus.
+  der Signalisierung. Der [Dauerlauf mit eigenen Daten](README.md#dauerlauf-und-zeitachsen)
+  deckt drei Stunden beschleunigte Medienzeit und zwei Minuten mit
+  synchronisierten Senken ab.
   Rohe Elementarströme liefern keine Transportzeitstempel. Dafür gibt es
   separate [GStreamer-Tests](../gstreamer/tests/reference.rs).
 

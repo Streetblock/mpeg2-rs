@@ -409,6 +409,13 @@ cargo test --locked -p gst-plugin-mpeg2rs --test reference --test decoder -- --i
 cargo deny --workspace --locked check licenses
 ```
 
+The standard plugin tests use `appsrc`, `queue` and `fakesink` to check
+backpressure on both tracks and 33-bit timestamp wrap. Other tests inject
+transport loss or damaged slices and verify recovery through the full Rust
+playback path. The [extended playback tests](benchmarks/README.md#sd-wiedergabe-unter-last)
+cover a live source, sustained SD playback, timing on the audio PID with
+numbered markers, and comparisons with GStreamer and libav.
+
 ## Architecture
 
 The default build uses only `core`. The optional demuxer uses `alloc` for

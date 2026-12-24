@@ -2,7 +2,12 @@
 //! This test exercises dynamic plugin discovery in an independent process.
 
 use gst::prelude::*;
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 const FRAMES: usize = 25;
 const FRAME_BYTES: usize = 352 * 288 * 3 / 2;
@@ -42,20 +47,38 @@ impl Fixture {
     }
 
     fn run(&self, tool: &str, args: &str) -> String {
-        let output = Command::new(tool)
+        // Keep the child able to write bus messages while we watch for a
+        // stalled pipeline. Each fixture runs its commands sequentially.
+        let stdout = self.dir.join("stdout");
+        let stderr = self.dir.join("stderr");
+        let mut child = Command::new(tool)
             .current_dir(&self.dir)
             .env("LC_ALL", "C")
             .env("GST_PLUGIN_PATH_1_0", self.library.parent().unwrap())
             .env("GST_REGISTRY_1_0", self.dir.join("registry.bin"))
             .args(args.split_ascii_whitespace())
-            .output()
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
             .expect("install GStreamer tools to run the reference test");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("{tool} {args} timed out after 30 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(
-            output.status.success(),
+            status.success(),
             "{tool} {args} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&fs::read(stderr).unwrap())
         );
-        String::from_utf8(output.stdout).unwrap()
+        fs::read_to_string(stdout).unwrap()
     }
 
     fn decode(&self, source: &str, parser: &str, label: &str, raw_caps: &str) -> Vec<u64> {
@@ -86,6 +109,10 @@ impl Fixture {
                 multifilesink post-messages=true location={label}-%02d.yuv"
             ),
         );
+        Self::timestamps(&messages, label)
+    }
+
+    fn timestamps(messages: &str, label: &str) -> Vec<u64> {
         let mut pts = Vec::new();
         for line in messages.lines().filter(|s| s.contains("GstMultiFileSink,")) {
             let index = pts.len();
@@ -374,9 +401,9 @@ fn live_input_matches_the_same_transport_stream_decoded_from_disk() {
     let fixture = Fixture::new("live");
     // All branches receive the very same encoded bytes. The recording
     // lets the file-based reference run independently of encoder latency.
-    fixture.run(
+    let messages = fixture.run(
         "gst-launch-1.0",
-        "-q videotestsrc is-live=true num-buffers=50 pattern=ball !
+        "-m videotestsrc is-live=true num-buffers=50 pattern=ball !
          video/x-raw,format=I420,width=352,height=288,framerate=25/1 !
          mpeg2enc format=3 b-per-refframe=2 ! mpegvideoparse ! mpegtsmux ! tee name=t
          t. ! queue ! filesink location=live.ts
@@ -384,16 +411,40 @@ fn live_input_matches_the_same_transport_stream_decoded_from_disk() {
          v. ! queue ! mpegvideoparse ! avdec_mpeg2video !
          video/x-raw,format=I420 ! filesink location=live.yuv
          v. ! queue ! rsmpeg2videoparse ! avdec_mpeg2video !
-         video/x-raw,format=I420 ! filesink location=parsed.yuv",
+         video/x-raw,format=I420 ! filesink location=parsed.yuv
+         v. ! queue ! rsmpeg2videoparse ! rsmpeg2videodec !
+         video/x-raw,format=I420 !
+         multifilesink sync=true post-messages=true location=live-%02d.yuv",
     );
-    fixture.run(
-        "gst-launch-1.0",
-        "-q filesrc location=live.ts ! tsdemux ! mpegvideoparse ! avdec_mpeg2video !
-         video/x-raw,format=I420 ! filesink location=reference.yuv",
+    let live = Fixture::timestamps(&messages, "live");
+    let reference = fixture.decode(
+        "filesrc location=live.ts ! tsdemux",
+        "mpegvideoparse",
+        "reference",
+        "video/x-raw,format=I420",
     );
+    // Compare the actual timeline of this recording. Encoders can supply
+    // nonuniform PTS around reordered B-pictures.
+    assert_eq!(reference.len(), 50);
+    assert!(!reference.contains(&u64::MAX));
+    assert_eq!(live, reference, "live PTS differ from the reference");
+    let sizes = [FRAME_BYTES; 50];
+    let replay = fixture.compare_i420(
+        "filesrc location=live.ts ! rsmpeg2tsdemux",
+        "reference",
+        &sizes,
+        3,
+    );
+    assert_eq!(live, replay, "live PTS differ from replay");
+    fixture.compare_pixels("live", DECODER, &sizes);
+
+    // With libav fixed, isolate demuxer and parser differences exactly.
     let actual = fs::read(fixture.dir.join("live.yuv")).unwrap();
     assert_eq!(actual.len(), 50 * FRAME_BYTES);
-    assert!(actual == fs::read(fixture.dir.join("reference.yuv")).unwrap());
+    for (i, frame) in actual.as_chunks::<FRAME_BYTES>().0.iter().enumerate() {
+        let expected = fs::read(fixture.dir.join(format!("reference-{i:02}.yuv"))).unwrap();
+        assert!(frame.as_slice() == expected, "libav live frame {i}");
+    }
     assert!(actual == fs::read(fixture.dir.join("parsed.yuv")).unwrap());
 }
 

@@ -17,8 +17,9 @@ optionalen Wiedergabemodus von M5f läuft auch LEP 11 durch.
 Die [Abnahme des Decoders](benchmarks/CONFORMANCE.md#abnahme-des-decoders)
 und die [Bewertung der Eingabeströme](benchmarks/CONFORMANCE.md#abnahme-der-eingabeströme)
 haben getrennte Prüfkriterien. Der formale Nachweis bleibt offen.
-Der Bitwriter für M6 erzeugt bereits die Header
-unserer Testströme. Der TS-Muxer kann parallel entstehen.
+**M5n** prüft jetzt die vollständige SD-Wiedergabe unter Last und bei
+Störungen. **M5o** bereitet die öffentliche CI und die nächste Crate-Version
+vor. Anschließend beginnt der Encoder mit I-Bildern.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
 (MP@ML) über MPEG-2 Transport Stream**. Es umfasst progressives und
@@ -36,14 +37,19 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M3 · umgesetzt | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
 | M3.1 · umgesetzt | TS-Paketfolgen gemeinsam verarbeiten und den Durchsatz des Demuxers messen | M3 |
 | M4 · umgesetzt | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
-| M5 · Abnahme offen | Video decodieren und in GStreamer anzeigen | M4 |
-| M6 · vorbereitet | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
-| M7 | Video- und Audiospuren in TS verpacken | M2 und M3, parallel zu M4–M6 |
+| M5a–m · formale Abnahme offen | SD-Video decodieren und in GStreamer anzeigen | M4 |
+| M5n · in Arbeit | Live-Wiedergabe, Dauerbetrieb und Wiederanlauf prüfen | M3–M5m |
+| M5o | Öffentliche CI, API-Prüfung und Vorbereitung von `mpeg2 0.2.0` | M5n |
+| M6a–d · vorbereitet | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
+| M7 | Video- und Audiospuren in TS verpacken | M2 und M3, unabhängig vom eigenen Encoder testbar |
 | M8 | Durchgängige Aufnahme und Wiedergabe für MP@ML freigeben | M3–M7 |
 
-Die Nummern geben die empfohlene Reihenfolge für eine Person an. Bei
-paralleler Arbeit kann der Videopfad direkt mit einem Elementarstrom
-beginnen. Erst bei M8 müssen alle fünf Plugin-Elemente zusammenspielen.
+Die praktische Wiedergabeprüfung zieht einen Teil von M8 vor. Der
+formale Normabgleich läuft weiter, sobald die benötigten Vorgaben und
+Referenzen vorliegen. Er bleibt Voraussetzung für eine Konformitätsaussage.
+Bis M8 stehen SD-Wiedergabe und Aufnahme im Vordergrund. SIMD und andere
+gezielte Optimierungen folgen einem nachgewiesenen Engpass. HD, 4:2:2
+und MP4 bleiben spätere Ausbaustufen.
 
 **Architektur.** Transport, Videosyntax und Bildverarbeitung bekommen
 getrennte Rust-APIs. Der `no_std`-Kern verarbeitet geliehene Eingabedaten.
@@ -212,6 +218,8 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5k · umgesetzt | Decoder und Eingaben unabhängig bewerten | Standardmodus, Wiedergabeoption, Bildvergleich, Makroblocklängen und Eingabebefunde getrennt protokollieren |
 | 5l · lokaler Vergleich umgesetzt | Statische Rechengenauigkeit bei identischen Referenzbildern | Zweiter Rechenweg für Prädiktion, inverse Quantisierung und IDCT. Unabhängige vollständige Referenz und Normabgleich bleiben offen. |
 | 5m · lokale Prüfung umgesetzt | Dynamische Ausgabe bei kontrollierter Zufuhr, Bildzeiten und Feldfolge | Testuhr, synchronisierte GStreamer-Senke und Zeitprüfung der 43 lokalen Ströme. Normative Messbedingungen und Toleranzen bleiben offen. |
+| 5n · in Arbeit | Stabilität der vollständigen Wiedergabekette | Live-Test, beschleunigter Dauerlauf, Rückstau, Paketverlust und Neustart |
+| 5o · geplant | Automatisierte Tests und API-Prüfung | Vorbereitung von `mpeg2 0.2.0` |
 
 **M5a · I-Bilder**
 
@@ -409,6 +417,44 @@ noch offenen formalen Abnahme.
   Anfangsintervalle und die Quantisierung der Zeitwerte anhand der
   anwendbaren Testvorgaben bewerten.
 
+### M5n · Stabilität der Wiedergabe
+
+Ziel ist eine belastbare Aussage zur heutigen Kette
+`rsmpeg2tsdemux ! rsmpeg2videoparse ! rsmpeg2videodec`. Der
+[Prüfaufbau und die Messwerte](benchmarks/README.md#sd-wiedergabe-unter-last)
+trennen Durchsatz, Medienzeit und tatsächlich verstrichene Zeit.
+
+- [x] [Live-Quelle und Aufnahme](gstreamer/tests/reference.rs) mit
+  denselben codierten Bytes über alle drei eigenen Elemente vergleichen.
+  Bildfolge, PTS und sichtbare Pixel zusätzlich gegen libav prüfen.
+- [x] [Paketverlust und beschädigte Eingaben](gstreamer/tests/streams/recovery.rs)
+  vom TS-Paket bis zum Rohbild verfolgen. Wiederanlauf am nächsten
+  unabhängigen Bild und Neustart nach Flush ohne alte Bilder prüfen.
+- [x] [Rückstau](gstreamer/tests/endurance.rs) auf beiden Zweigen einzeln
+  erzeugen. Nach Freigabe müssen alle Bilder und PES-Marker in der richtigen
+  Reihenfolge eintreffen, auch über den 33-Bit-Zeitüberlauf hinweg.
+- [x] Drei Stunden Medienzeit bei 720 × 576 und 25 Hz beschleunigt
+  durchlaufen. Alle Zeitstempel gegen zwei unabhängige Sollfolgen prüfen.
+  Nach dem Warmlauf darf der gemessene Prozessspeicher um höchstens
+  16 MiB steigen. Das ist eine lokale Prüfschwelle.
+- [ ] Zusätzlich mehrere Stunden mit der Systemuhr abspielen. Den
+  Zeitversatz mit einer echten, zur Nutzung freigegebenen Audiospur
+  über einen externen Audiodecoder prüfen. Marker auf der Audio-PID
+  decken bisher nur den Transport und die gemeinsame Zeitachse ab.
+
+### M5o · CI und Vorbereitung von mpeg2 0.2.0
+
+- [ ] Öffentliche CI mit selbst erzeugten Testströmen einrichten.
+  Formatierung, Clippy, Kern mit und ohne `alloc`, Portabilität und die
+  GStreamer-Integration prüfen. ISO-Material bleibt vollständig lokal.
+  Mehrstundenmessungen und Tests mit engen Echtzeitgrenzen separat ausführen.
+- [ ] Öffentliche API, Fehlerverhalten, Puffergrenzen und Beispiele für
+  die Wiedergabe prüfen. Änderungen seit 0.1.0 und verbleibende Grenzen
+  von Decoder, Seek und Plattformunterstützung dokumentieren.
+- [ ] Lizenzprüfung und Paketprüfung durchführen. Die Freigabe des
+  Kern-Crates und die Installation des Plugins getrennt dokumentieren.
+  Die Veröffentlichung erfolgt erst nach gesondertem Auftrag.
+
 ### M6 · Encoder
 
 Der [interne Bitwriter](src/video/encoder.rs) schreibt bereits Bits,
@@ -419,16 +465,18 @@ Der Referenztest prüft
 feste Sollbytes, Ausrichtung, Platzmangel und die unabhängige Decodierung
 durch libav. Die vorgegebenen Makroblöcke und VLCs bleiben Testdaten.
 
-1. **Intra.** Den Bitwriter in den Encoder einbinden. Vorwärts-DCT,
+1. **M6a · I-Bilder.** Progressives I420 in den Encoder einspeisen.
+   Den Bitwriter einbinden. Vorwärts-DCT,
    Quantisierung und Entropiecodierung für I-Bilder implementieren.
    Einen einfachen Elementarstrom über
    [`GstVideoEncoder`](https://gstreamer.freedesktop.org/documentation/video/gstvideoencoder.html)
    ausgeben und durch einen unabhängigen Decoder abspielen.
-2. **Bewegung.** Zuerst P-Bilder mit begrenzter Bewegungssuche, danach
-   B-Bilder und konfigurierbare GOPs ergänzen. Für die Prädiktion die lokal
-   rekonstruierten Referenzen verwenden. Dieselben Rekonstruktionsroutinen
-   wie im Decoder nutzen. PTS, DTS, Latenz und erzwungene Schlüsselbilder prüfen.
-3. **Sendebetrieb.** Zeilensprung, Szenenwechsel, variable und konstante
+2. **M6b · P-Bilder.** Begrenzte Bewegungssuche und Vorwärtsprädiktion
+   ergänzen. Referenzbilder mit denselben Routinen wie im Decoder lokal
+   rekonstruieren und auf Fehlerfortpflanzung prüfen.
+3. **M6c · B-Bilder.** Bidirektionale Prädiktion und konfigurierbare
+   GOPs ergänzen. PTS, DTS, Latenz und erzwungene Schlüsselbilder prüfen.
+4. **M6d · Sendebetrieb.** Zeilensprung, Szenenwechsel, variable und konstante
    Zielbitrate sowie das VBV-Puffermodell ergänzen. Einen Modus mit geringer
    Verzögerung ohne B-Bilder anbieten.
 
@@ -443,7 +491,7 @@ können gemeinsame Fehler von Encoder und Decoder verdecken.
 
 ### M7 · TS-Muxer
 
-Schon vor dem eigenen Encoder mit fremdcodierten Testspuren beginnen.
+Zunächst mit unabhängig codierten Testspuren prüfen.
 PES bilden, PIDs vergeben, PAT und PMT wiederholen, PCR einfügen und
 Kontinuitätszähler führen. Erst einen Einzelprogrammstrom mit 188-Byte-Paketen
 erzeugen, dann Audio, mehrere Programme, konstante Transportrate mit
@@ -460,8 +508,9 @@ endender Audioeingang darf die Videoausgabe nicht blockieren.
 
 ### M8 · Freigabe für Aufnahme und Wiedergabe
 
-- [ ] **Wiedergabe** mit eigenem Demuxer, Parser und Decoder. Datei und
-  Live-Quelle, Programmwechsel, Suchen, Streamabbruch und Neustart testen.
+- [ ] **Wiedergabe** mit eigenem Demuxer, Parser und Decoder. Die
+  M5n-Prüfungen mit Aufnahmen aus M6 und M7 wiederholen. Programmwechsel,
+  Suchen, Streamabbruch und Neustart über die gesamte Kette testen.
 - [ ] **Aufnahme** mit eigenem Encoder und Muxer. Das Ergebnis in einer
   fremden Pipeline abspielen. Umgekehrt fremde Aufnahmen lesen.
 - [ ] **Vollständiger Durchlauf** von Rohvideo über Encoder, TS-Muxer,
