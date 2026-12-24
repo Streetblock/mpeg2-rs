@@ -110,6 +110,14 @@ fn reference<const INVERSE: bool>(input: &[i32; 64], matrix: &[[f64; 8]; 8]) -> 
     core::array::from_fn(|i| rounded::<INVERSE>(input, i, result[i]))
 }
 
+// Shared by the block statistics and the picture-level static comparison.
+pub(in crate::video::decoder) fn reference_idct(input: &[i32; 64]) -> [i32; 64] {
+    static INVERSE: std::sync::LazyLock<[[f64; 8]; 8]> = std::sync::LazyLock::new(|| {
+        core::array::from_fn(|x| core::array::from_fn(|k| basis(x, k)))
+    });
+    reference::<true>(input, &INVERSE)
+}
+
 #[test]
 fn reference_generator_and_rounding() {
     // Independent checkpoints for the first row and final sample of each

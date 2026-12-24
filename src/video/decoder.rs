@@ -9,6 +9,8 @@ mod display;
 pub use display::DisplayDecoder;
 mod motion;
 mod refresh;
+#[cfg(test)]
+mod static_check;
 mod transform;
 mod vectors;
 mod vlc;
@@ -212,6 +214,8 @@ pub struct Decoder {
     have_previous: bool,
     first_field: Option<FirstField>,
     counts: Option<counts::Tracker>,
+    #[cfg(test)]
+    oracle: Option<static_check::Oracle>,
 }
 
 // An incomplete anchor occupies the older buffer. Carry the original
@@ -538,6 +542,8 @@ impl Decoder {
             _ => None,
         };
         let mut surface = Surface {
+            #[cfg(test)]
+            oracle: self.oracle.as_mut().map(|oracle| oracle.begin(luma)),
             planes: [y, cb, cr],
             references,
             count_slots,
@@ -732,6 +738,8 @@ impl Matrices {
 }
 
 struct Surface<'a> {
+    #[cfg(test)]
+    oracle: Option<&'a mut static_check::Oracle>,
     planes: [&'a mut [u8]; 3],
     references: [Option<[&'a [u8]; 3]>; 2],
     count_slots: Option<&'a mut [counts::Slot]>,
@@ -751,6 +759,10 @@ impl Surface<'_> {
         structure: u8,
         prediction: &Prediction,
     ) -> Result<(), DecodeError> {
+        #[cfg(test)]
+        if self.oracle.is_some() {
+            return static_check::predict(self, column, row, structure, prediction);
+        }
         match prediction {
             Prediction::Intra => Err(DecodeError::InvalidPicture),
             Prediction::Frame {
@@ -1005,6 +1017,19 @@ impl Surface<'_> {
             let mut block = [0i32; 64];
             mode.coefficients::<MPEG1>(bits, luma, &mut dc[component], &mut block)?;
             let pitch = stride * step;
+            #[cfg(test)]
+            if let Some(oracle) = &mut self.oracle {
+                let (samples, transformed) = oracle.transform::<MPEG1>(block, &mode, self.matrices);
+                for (line, values) in samples.as_chunks::<8>().0.iter().enumerate() {
+                    let start = line * pitch;
+                    oracle.transformed[component][(y * stride + x + start) / 8] = transformed;
+                    for (dst, &value) in plane[start..start + 8].iter_mut().zip(values) {
+                        let predicted = if mode.intra { 0 } else { i32::from(*dst) };
+                        *dst = (predicted + value.clamp(-256, 255)).clamp(0, 255) as u8;
+                    }
+                }
+                continue;
+            }
             if mode.intra {
                 let samples = transform::reconstruct::<MPEG1>(
                     &mut block,

@@ -284,6 +284,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod accuracy;
+pub(super) mod accuracy;
 #[cfg(test)]
 mod bounds;

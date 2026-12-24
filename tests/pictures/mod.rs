@@ -1,4 +1,7 @@
 //! Independent hand-built sequences and intra pictures for decoder tests.
+extern crate alloc;
+use self::alloc::{vec, vec::Vec};
+
 pub const GROUP: &[u8] = &[0, 0, 1, 0xb8, 0, 8, 0, 0x40];
 pub const INTRA: &[u8] = &[0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8];
 pub const CODING: &[u8] = &[0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0x41, 0x80];

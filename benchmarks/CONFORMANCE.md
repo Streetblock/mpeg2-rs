@@ -1,6 +1,6 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5k. Die formale Konformität ist für den Decoder
+**Stand 24. Dezember 2026, M5l. Die formale Konformität ist für den Decoder
 und für die einzelnen Eingabeströme getrennt zu beurteilen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
@@ -29,7 +29,7 @@ anwendbarer Berichtigungen und die unten genannten Messungen.
 
 | Anforderung | Vorhandener Nachweis | Noch zu prüfen |
 | --- | --- | --- |
-| §§6.3.1–2, 6.4.1 und 6.4.4, Rechengenauigkeit | [Sollwerte für eigene Blöcke](../tests/intra.rs), [IDCT-Statistik und Fehlergrenze](#genauigkeit-der-idct), laufende I420-Vergleiche | Arithmetik ohne und mit IDCT separat prüfen. Für den statischen Vergleich die vorgeschriebenen Referenzbilder vor der Prädiktion bereitstellen und die maßgeblichen Fehlerschranken je Fall anwenden. ISO/IEC 23002-1, Anhänge A und B, vollständig abgleichen. |
+| §§6.3.1–2, 6.4.1 und 6.4.4, Rechengenauigkeit | [Sollwerte für eigene Blöcke](../tests/intra.rs), [IDCT-Statistik und Fehlergrenze](#genauigkeit-der-idct), [statischer Vergleich](#statische-prüfung-mit-kontrollierten-referenzbildern) | Vollständig unabhängigen Referenzdecoder mit denselben Ankern verwenden. Fehlerschranken je Fall und ISO/IEC 23002-1, Anhänge A und B, vollständig abgleichen. |
 | §§6.3.3, 6.4.2 und 6.4.5, Ausgabe und Zeitverhalten | Bildanzahl, Reihenfolge, Entleerung, [Zeitstempel aus TS](../gstreamer/tests/reference.rs) und [Halbbilder](../tests/interlaced.rs) | Dynamischer Test bei kontrollierter Zufuhr mit gemessenen Ausgabezeitpunkten, Feldparität und Wiederholungen nach [H.262 §7.12](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=127). Die VBV-Rechnung misst keine Ausgabetermine. |
 | §§6.3.4–5, MPEG-1 und Profilhierarchie | [Eigene MPEG-1-Fälle](../tests/mpeg1.rs) sowie [MP@LL, SP@ML und MP@ML](../tests/mpml.rs) | Die anwendbaren Fälle jeder Teilmenge mit dem vorgeschriebenen Verfahren auswerten. |
 | §§6.3.6–7, Erweiterungen, Nullfüllung und Nutzerdaten | [Eigener Fall](examples/mpml.rs) mit reservierter Erweiterung, Nullbytes und Nutzerdaten auf Sequenz- und Bildebene | Zulässige Positionen und Kombinationen vollständig mit den Vorgaben abgleichen. |
@@ -50,9 +50,85 @@ keine vollständige normative Abdeckung.
 
 Die [frühere Fassung des statischen Prüfverfahrens](https://www.normsplash.com/Samples/AS/113172316/AS-NZS-13818.4-2002-en-2.pdf#page=7)
 beschreibt das Einsetzen gleicher Referenzbilder in die Bildspeicher.
-Unsere fortlaufenden Vergleiche lassen dagegen jeden Decoder seine eigenen
-Referenzen verwenden. Wir übernehmen keine numerischen Grenzwerte aus
-der früheren Fassung für die Abnahme von 2004.
+Die fortlaufenden I420-Vergleiche mit libav und MSSG lassen jeden Decoder
+seine eigenen Referenzen verwenden. Der statische Test in M5l kontrolliert
+diese Referenzen gezielt.
+
+## Statische Prüfung mit kontrollierten Referenzbildern
+
+Der [lokale Test](../src/video/decoder/static_check.rs) verwendet zwei
+Decoderinstanzen in Codierreihenfolge. Der Prüfling rekonstruiert jedes
+Bild wie bei der normalen Decodierung. Die zweite Instanz berechnet aus
+den gelesenen Koeffizienten und Bewegungsvektoren die [Prädiktion](../src/video/decoder/static_check/prediction.rs),
+inverse Quantisierung, Sättigung und Mismatch Control separat. Ihre
+[IDCT](../src/video/decoder/transform/accuracy.rs) verwendet zwei
+Gleitkomma-Matrixprodukte und eine zusätzliche Prüfung exakter Rundungsfälle.
+Die beiden Instanzen teilen Parser, VLC-Decodierung, Vektorableitung,
+Blockanordnung und Pufferverwaltung. Fehler in diesen gemeinsamen Teilen
+können unentdeckt bleiben.
+
+Die Richtung des Austauschs folgt der [historischen Beschreibung in
+§2.4.4.4](https://www.normsplash.com/Samples/AS/113172316/AS-NZS-13818.4-2002-en-2.pdf#page=7).
+Nach dem Vergleich übernimmt die zweite Instanz die rekonstruierten
+I- und P-Anker des Prüflings. So liest sie bei der nächsten Prädiktion
+dieselben Samples. Beide Decoder laufen dafür synchron. Ein vollständiges
+Video muss nicht zwischengespeichert werden. Ein B-Bild ersetzt keinen
+Anker. Bei Halbbildern wird jede Parität genau einmal verglichen. Das
+erste Feld steht schon vor der Prädiktion des zweiten kontrolliert zur
+Verfügung, wie für [Feldprädiktion nach H.262 §7.6.2](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=94)
+erforderlich. Die Messung schließt die codierten Randbereiche außerhalb
+der sichtbaren Bildfläche ein, weil sie in spätere Prädiktionen eingehen.
+
+Unsere lokalen Grenzen orientieren sich an [§2.4.4.1 der früheren
+Fassung](https://www.normsplash.com/Samples/AS/113172316/AS-NZS-13818.4-2002-en-2.pdf#page=1).
+Pro Bild prüfen wir reine Prädiktionen ohne Restwert exakt. Dieselbe
+strengere Prüfung verwenden wir zusätzlich für Intra-Blöcke mit
+ganzzahligem DC-Ausgabewert und ohne AC-Koeffizienten. Für die übrigen
+transformierten Blöcke erlaubt der lokale Test höchstens zwei Stufen
+Abweichung je Sample. Die Zuordnung pro Block ist unsere Prüfmethode.
+Die [Vorschau der Ausgabe 2004](https://cdn.standards.iteh.ai/samples/40092/15a0aeb319344473abe7f78b200ee513/ISO-IEC-13818-4-2004.pdf#page=4) belegt die Gliederung,
+aber nicht den vollständigen Wortlaut von §6.4.4 oder die aktuellen
+Toleranzen je Testfall.
+
+### Ergebnis für die 43 regulären Ströme
+
+42 Ströme durchliefen den Test im Standardmodus. LEP 11 benötigte wieder
+die Wiedergabeoption. Zusammen ergeben sich 1.665 codierte Bilder,
+darunter 380 Halbbilder, und damit 1.475 Vollbilder. Die entpackten
+Eingaben stimmen per SHA-256 mit M5k überein. Kein Sample überschritt
+die jeweilige lokale Grenze.
+
+| Prüfgruppe | Samples einschließlich Rand | Abweichungen bei gleichen Ankern | Größte Differenz Y/Cb/Cr | Abweichungen bei eigenen Ankern |
+| --- | ---: | ---: | ---: | ---: |
+| Exakte Prüfung | 231.631.808 | 0 | 0/0/0 | 2.036 |
+| Übrige transformierte Blöcke | 351.092.416 | 1.494 | 1/1/1 | 8.115 |
+| Gesamt | 582.724.224 | 1.494 | 1/1/1 | 10.151 |
+
+1.479 Abweichungen entfallen auf die Standardläufe und 15 auf den
+gesonderten Lauf von LEP 11. Die Gegenprobe mit eigenen Ankern lässt
+beide Rechenwege unverändert und unterbindet nur die Übernahme der
+Referenzwerte. Dadurch steigt die Anzahl unterschiedlicher Samples in
+35 Strömen, die größte Differenz bleibt bei einer Stufe. Die Gegenprobe
+erklärt die Wirkung fortgepflanzter Rundungsabweichungen innerhalb
+dieser beiden Rechenwege. Sie erklärt nicht automatisch die gesonderten
+Differenzen zu libav.
+
+**Prüfmaterial.** [§2.4.4.3 der früheren Fassung](https://www.normsplash.com/Samples/AS/113172316/AS-NZS-13818.4-2002-en-2.pdf#page=2)
+nennt für die gerundete mathematische IDCT vor der Sättigung den Bereich
+−384 bis 383. Nur Teracom VLC4 enthält nach unserer Berechnung Werte
+außerhalb dieses Bereichs. Alle 2.304 Fälle mit Extremwerten von −493
+und +493 wurden zusätzlich durch eine direkte zweidimensionale Summe
+aus denselben rekonstruierten Koeffizienten bestätigt. Sie blieben im
+Bildvergleich enthalten. Das ist ein Befund zum historischen Prüfbereich.
+Seine Bedeutung für die anzuwendende Ausgabe bleibt offen.
+
+Die [eigenen Tests](../src/video/decoder/static_check/tests.rs) schleusen
+gezielt Abweichungen ein und prüfen unter anderem deren Begrenzung auf
+ein Bild, Feld-DCT, die letzte gepolsterte Chromazeile, I/P- und P/P-Paare,
+B-Halbbilder, MPEG-1 und abgebrochene Eingaben. Der Prüfpfad ist nur
+unter `cfg(test)` enthalten. Auf Linux x86-64 waren die mit Rust 1.100.1
+und `-O` erzeugten Maschinenbefehle der Bibliothek mit `alloc` gegenüber
+M5k (`fe55755`) identisch.
 
 ## Abnahme der Eingabeströme
 
@@ -575,9 +651,35 @@ cargo test --locked --all-features --test mpeg1_reference -- --ignored
 cargo test --locked -p gst-plugin-mpeg2rs --test mpeg1
 cargo test --locked --release --all-features --lib video::decoder::transform -- --include-ignored --nocapture
 cargo test --locked --release --manifest-path benchmarks/Cargo.toml --example mpml
-python3 -B -m unittest discover -s benchmarks -p test_mpml.py
+cargo test --locked --release --lib --features alloc static_check
+python3 -B -m unittest discover -s benchmarks -p 'test_*.py'
 cargo run --locked --release --manifest-path benchmarks/Cargo.toml --example mpeg1_conformance
 ```
+
+### Lokaler statischer Vergleich
+
+Für einen vorhandenen Elementarstrom setzt man `MPEG2_STATIC_ES` auf
+den absoluten Dateipfad. Der direkte Test liest bis zu 128 MiB. Bei
+fehlendem Pfad führt er nur eine eigene synthetische Probe aus.
+
+```sh
+MPEG2_STATIC_ES="$ES" MPEG2_STATIC_DRIFT=1 cargo test --locked --release --features alloc --lib video::decoder::static_check::local_stream -- --exact --ignored --nocapture
+python3 -B benchmarks/static_check.py "$MAIN_PROFILE" --drift > "${TMPDIR:-/tmp}/mpml-static.tsv"
+```
+
+Der [Serienlauf](static_check.py) verwendet die lokalen Archive wie im
+[ISO-Vergleich](#separater-lokaler-iso-vergleich) und benötigt keine
+externen Referenzbilder. Er prüft standardmäßig die reguläre Gruppe,
+optional `--group twilight_zone`. Nur bei unvollständiger Decodierung
+folgt ein gesonderter Versuch mit `MPEG2_STATIC_PLAYBACK=1`. Ein solcher
+Versuch lässt den Standardlauf und damit den Serienlauf fehlschlagen.
+Für die 43 regulären Ströme ist der Exitcode wegen LEP 11 daher 1.
+`--drift` ergänzt die Gegenprobe mit getrennten Referenzen. In der TSV
+beziehen sich `exact_diff` und `idct_diff` auf die kontrollierten Anker,
+`free_exact_diff` und `free_idct_diff` auf die Gegenprobe. `outside_range`
+zählt die auffälligen IDCT-Zwischenwerte getrennt vom Bildurteil.
+`failure_at` gibt bei Überschreitung die nullbasierte Bildnummer in
+Codierreihenfolge, Ebene (0/1/2 für Y/Cb/Cr), Spalte und Zeile an.
 
 ### Optionaler lokaler Filmtest
 

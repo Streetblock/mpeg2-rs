@@ -1,4 +1,7 @@
 //! Hand-authored MPEG-1 pictures, shared by core, plugin and reference tests.
+extern crate alloc;
+use self::alloc::{vec, vec::Vec};
+
 pub struct Probe {
     pub name: &'static str,
     pub constrained: bool,
