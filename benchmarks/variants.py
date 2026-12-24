@@ -62,22 +62,26 @@ def compare(path, directories):
         print(f"{statistics.median(rates):6.0f} MiB/s  {label}")
 
 
-def peak_memory(path, directories):
+def peak_memory(path, directories, video=False):
     # Separate processes keep the byte-for-byte preflight and Python itself
     # out of the measured peak. Warm each registry before measuring.
     with tempfile.TemporaryDirectory() as temp:
         reading = Path(temp) / "rss"
         variants = []
         for index, directory in enumerate([*directories, None]):
-            name = "rsmpeg2tsdemux" if directory else "tsdemux"
+            if video:
+                name = "rsmpeg2videoparse" if directory else "mpegvideoparse"
+            else:
+                name = "rsmpeg2tsdemux" if directory else "tsdemux"
             env = dict(os.environ, GST_PLUGIN_PATH_1_0=str(directory or ""),
                        GST_REGISTRY_1_0=f"{temp}/{index}.bin")
             details = subprocess.check_output(["gst-inspect-1.0", name], env=env, text=True)
             if directory and str(directory / "libgstmpeg2rs.so") not in details:
                 raise RuntimeError(f"plugin not found in {directory}")
+            caps = ["video/mpeg,mpegversion=2,systemstream=false", "!"] if video else []
             cmd = ["/usr/bin/time", "-f", "%M", "-o", reading, "gst-launch-1.0", "-q",
                    "filesrc", f"location={path}", "blocksize=16384", "!", "tee",
-                   "pull-mode=never", "!", name, "!", "fakesink", "sync=false",
+                   "pull-mode=never", "!", *caps, name, "!", "fakesink", "sync=false",
                    "enable-last-sample=false"]
             variants.append((directory or name, cmd, env, []))
         for i in range(9):
@@ -92,9 +96,12 @@ def peak_memory(path, directories):
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--worker":
         measure(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "--video-rss":
+        peak_memory(Path(sys.argv[2]), [Path(sys.argv[3]).resolve()], video=True)
     elif len(sys.argv) >= 5 and sys.argv[1] == "--rss":
         peak_memory(Path(sys.argv[2]), [Path(d).resolve() for d in sys.argv[3:]])
     elif len(sys.argv) >= 4:
         compare(Path(sys.argv[1]), [Path(d).resolve() for d in sys.argv[2:]])
     else:
-        sys.exit("usage: variants.py [--rss] INPUT.ts BASE_DIR [OTHER_DIR ...] EXPERIMENT_DIR")
+        sys.exit("usage: variants.py [--rss] INPUT.ts BASE_DIR [OTHER_DIR ...] EXPERIMENT_DIR"
+                 " | --video-rss INPUT.m2v PLUGIN_DIR")

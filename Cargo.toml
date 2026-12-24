@@ -7,7 +7,7 @@ resolver = "3"
 name = "mpeg2"
 version = "0.1.0"
 edition = "2024"
-description = "Parse and demultiplex MPEG-2 transport streams in no_std Rust"
+description = "Parse MPEG-2 video and demultiplex transport streams in no_std Rust"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["mpeg2", "mpeg-ts", "m2ts", "transport-stream"]
@@ -40,3 +40,7 @@ harness = false
 name = "demux"
 harness = false
 required-features = ["alloc"]
+
+[[bench]]
+name = "video"
+harness = false

@@ -1,15 +1,22 @@
-//! GStreamer adapter for the mpeg2 transport demultiplexer.
+//! GStreamer adapters for the transport demultiplexer and MPEG-2 video parser.
 #![forbid(unsafe_code)]
 
 mod element;
 mod output;
 mod timeline;
+mod video;
 
 use gst::{glib, prelude::*};
 
 glib::wrapper! {
     /// Push-mode transport demultiplexer with one source pad per supported PID.
     pub struct TsDemux(ObjectSubclass<element::TsDemux>) @extends gst::Element, gst::Object;
+}
+
+glib::wrapper! {
+    /// MPEG-2 video elementary stream parser with one coded picture per buffer.
+    pub struct VideoParse(ObjectSubclass<video::VideoParse>)
+        @extends gst_base::BaseParse, gst::Element, gst::Object;
 }
 
 fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
@@ -19,6 +26,12 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
         "rsmpeg2tsdemux",
         gst::Rank::NONE,
         TsDemux::static_type(),
+    )?;
+    gst::Element::register(
+        Some(plugin),
+        "rsmpeg2videoparse",
+        gst::Rank::NONE,
+        VideoParse::static_type(),
     )
 }
 

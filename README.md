@@ -1,9 +1,10 @@
 # mpeg2-rs
 
-`mpeg2` is a `no_std` Rust library for MPEG-2 transport streams. Read a
+`mpeg2` is a `no_std` Rust library for MPEG-2 transport streams and video. Read a
 single frame with `Packet` or recover packet boundaries in a byte stream
 with `Synchronizer`. Enable `alloc` to select a program and extract its
-elementary streams with `Demuxer`. The workspace also provides a
+elementary streams with `Demuxer`. Frame an elementary video stream with
+`video::Parser` without enabling any features. The workspace also provides a
 [GStreamer plugin](#gstreamer-plugin). This project is independent of the MPEG group.
 
 | Input frame | Returned bytes |
@@ -108,27 +109,63 @@ For a single known PES PID, `ts::pes::PesAssembler` needs no heap. It buffers
 at most 264 header bytes. A caller using it directly handles continuity,
 scrambling and extraction of the TS payload.
 
+## Parse MPEG-2 video
+
+The [video parser](src/video.rs) accepts non-scalable MPEG-2 video with
+in-band sequence headers. It reads sequence, group, picture and slice
+headers and the sequence, display and picture coding extensions defined in
+[H.262, sections 6.2 and 6.3](https://www.itu.int/rec/T-REC-H.262/en).
+It keeps user data and unknown extensions in the original byte stream.
+The [header functions](src/video/syntax.rs) also work independently.
+
+The caller owns the input. After `Step::NeedMore`, append more data to the
+unconsumed prefix. After `Step::Skip` or `Step::Picture`, consume exactly the
+reported size and repeat. Set `eof` for the last chunk and keep it set until
+the input is empty. Call `reset` on seek. The parser needs no heap and
+resumes scanning where it stopped. The default limit is 16 MiB per coded
+picture plus four bytes of lookahead. Use `Parser::with_limit` to lower it.
+
+One picture can span PES boundaries, and a single PES can carry several
+pictures. Each output includes any leading sequence and group headers. A
+field picture occupies one output. Framing requires the mandatory extensions
+and at least one slice with a valid header and payload bits. Corruption
+inside macroblocks, including truncation mid-block, requires a decoder to
+detect. Scalable sequences are rejected.
+
 ## GStreamer plugin
 
 The separate `gst-plugin-mpeg2rs` package builds the `mpeg2rs` plugin. Its
-`rsmpeg2tsdemux` element uses the Rust synchronizer and demuxer. It has rank
-NONE, so applications can select it explicitly without changing playback in
+`rsmpeg2tsdemux` element uses the Rust synchronizer and demuxer.
+`rsmpeg2videoparse` uses the Rust video parser. Both elements have rank
+NONE, so applications can select them explicitly without changing playback in
 other pipelines. The default workspace member is the standalone library.
 
 From a source checkout on Linux, install pkg-config and the development
-files for GStreamer 1.20 or newer, including GLib. For example, on Ubuntu
+files for GStreamer 1.20 or newer, including GstBase and GLib. For example, on Ubuntu
 the development packages include `libgstreamer1.0-dev` and `libglib2.0-dev`.
 Use the [Rust bindings setup guide](https://docs.rs/gstreamer/0.25.4/gstreamer/#installation)
 for other platforms. The following example decodes a recording with an
-MPEG-2 video track using the installed parser and libav decoder.
+MPEG-2 video track using the two Rust elements and the installed libav decoder.
 
 ```sh
 cargo build --locked -p gst-plugin-mpeg2rs --release
 export GST_PLUGIN_PATH_1_0="$PWD/target/release${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}"
 gst-inspect-1.0 rsmpeg2tsdemux
+gst-inspect-1.0 rsmpeg2videoparse
 gst-launch-1.0 filesrc location=recording.ts ! rsmpeg2tsdemux ! \
-  mpegvideoparse ! avdec_mpeg2video ! fakesink
+  rsmpeg2videoparse ! avdec_mpeg2video ! fakesink
 ```
+
+The video element uses [GstBaseParse](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
+for buffering and draining. It outputs `video/mpeg, mpegversion=2,
+systemstream=false, parsed=true` with one coded picture per buffer.
+It updates caps on sequence changes, including dimensions, frame rate,
+pixel aspect ratio, interlace mode and recognised profile, level and
+colour information. Picture flags and duration distinguish fields and
+repeats. Input timestamps are associated with the picture start. Supply
+PTS for presentation timing when decoding reordered pictures.
+
+The following settings and limits apply to the demuxer.
 
 - Set `program-number=2` to follow program 2. The default `-1` follows the
   first PAT entry. A new selection takes effect on the next input buffer
@@ -153,7 +190,8 @@ gst-launch-1.0 filesrc location=recording.ts ! rsmpeg2tsdemux ! \
 
 Run the GstHarness tests and the optional external pipeline comparisons
 from the checkout. The latter require the tools, `videotestsrc`, `mpeg2enc`,
-`mpegvideoparse`, `mpegtsmux`, `tsdemux`, `avdec_mpeg2video` and `multifilesink`.
+`avenc_mpeg2video`, `mpegvideoparse`, `mpegtsmux`, `tsdemux`, `avdec_mpeg2video`
+and `multifilesink`.
 Build and test with the same Cargo profile.
 
 ```sh
@@ -180,7 +218,7 @@ comparison separately.
 ```sh
 cargo test --locked
 cargo test --locked --all-features
-MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux
+MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video
 cargo test --locked --features alloc --test gstreamer -- --ignored
 ```
 
@@ -234,10 +272,15 @@ with one video stream. It rotates between single packets, blocks of 87
 packets and 16 KiB byte chunks. Only the last path includes synchronization.
 The consumer counts payload bytes. No video decoding is included.
 
+`cargo bench --locked --bench video` reports median picture framing throughput
+over 15 rounds and the size of the parser state. Set `MPEG2_VIDEO_SAMPLE` to
+a clean MPEG-2 elementary stream to replace the synthetic input. The benchmark
+checks the picture count and total bytes, excluding I/O and decoding.
+
 The separate `benchmarks` workspace in the source checkout compares complete
 PES delivery, checks bytes and timestamps, and measures plugin throughput
-and peak RSS. See the [M3.1 measurements](benchmarks/README.md) for the
-comparison against M3, `mpeg2ts-reader` and GStreamer's `tsdemux`.
+and peak RSS. See the [measurements](benchmarks/README.md) for comparisons
+against M3, `mpeg2ts-reader`, `tsdemux` and `mpegvideoparse`.
 
 The first plugin baseline used a 60-second MPEG-2 video TS (46,455,552 bytes,
 352 × 288, 25 fps, 6 Mbit/s target, synthetic snow). On the same Linux CPU
@@ -256,14 +299,15 @@ demuxer for GStreamer. It covers MPEG-2 video parsing, decoding and encoding
 (H.262), transport stream multiplexing and later MP4 interoperability.
 The library currently extracts a selected program's PES payloads. Some
 section-based stream types are passed through as raw TS payloads. Scrambled
-payloads are reported and discarded. Video parsing and decoding still use
-external elements.
+payloads are reported and discarded. The Rust video parser frames coded
+pictures. Video decoding and encoding still use external elements.
 
 ## License
 
 Choose either the [MIT License](LICENSE-MIT) or the
 [Apache License, Version 2.0](LICENSE-APACHE). GStreamer metadata advertises
-the MIT option as `MIT/X11`. The plugin links to the system GStreamer and
-GLib libraries. Those libraries, their plugins and the bindings retain
-their own licenses. The Rust bindings provide the safe plugin API, and
-`gstreamer-check` is used only in tests.
+the MIT option as `MIT/X11`. The plugin links to the system GStreamer,
+GstBase and GLib libraries. Those libraries, their plugins and the bindings
+retain their own licenses. The plugin uses the MIT OR Apache-2.0
+`gstreamer-base` bindings to reuse GStreamer's parser buffering and
+scheduling. `gstreamer-check` is used only in tests.

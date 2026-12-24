@@ -1,5 +1,6 @@
 """Warm GStreamer pipeline comparison. Run with the local plugin on GST_PLUGIN_PATH_1_0."""
 import os
+from pathlib import Path
 import statistics
 import sys
 import time
@@ -11,6 +12,8 @@ from gi.repository import Gst
 
 Gst.init(None)
 NAMES = ("tsdemux", "rsmpeg2tsdemux")
+PARSERS = ("mpegvideoparse", "rsmpeg2videoparse")
+VIDEO_CAPS = "video/mpeg,mpegversion=2,systemstream=false"
 ROUNDS = 15
 
 
@@ -18,6 +21,8 @@ def pipeline(path, name, block, push, verify):
     # A one-branch tee prevents pull scheduling without adding a queue or
     # another streaming thread. 'filesrc blocksize' alone cannot force this.
     bridge = "tee pull-mode=never ! " if push else ""
+    if name in PARSERS:
+        bridge += VIDEO_CAPS + " ! "
     pipe = Gst.parse_launch(
         f"filesrc name=source blocksize={block} ! {bridge}{name} name=demux ! "
         "fakesink name=out sync=false enable-last-sample=false"
@@ -69,21 +74,28 @@ def pipeline(path, name, block, push, verify):
         pipe.set_state(Gst.State.NULL)
 
 
-def main(path):
+def main(path, video=False):
     print(Gst.version_string())
-    for name in NAMES:
+    names = PARSERS if video else NAMES
+    for name in names:
         print(name, Gst.ElementFactory.find(name).get_plugin().get_filename())
     mib = os.stat(path).st_size / 1048576
-    for block, push in [(16384, False), (1316, True), (16384, True), (65536, True)]:
+    modes = [(16384, True)] if video else [(16384, False), (1316, True), (16384, True), (65536, True)]
+    for block, push in modes:
         print("forced push" if push else "automatic scheduling")
-        _, expected, data, stamps = pipeline(path, NAMES[0], block, push, True)
-        _, count, check, times = pipeline(path, NAMES[1], block, push, True)
+        _, expected, data, stamps = pipeline(path, names[0], block, push, True)
+        _, count, check, times = pipeline(path, names[1], block, push, True)
         assert count == expected and check == data, "payload mismatch"
-        assert times == stamps, "buffer boundaries, PTS or DTS differ"
+        if video:
+            # Raw elementary files have no input timestamps.
+            assert data == Path(path).read_bytes(), "elementary stream changed"
+            assert [s[2] for s in stamps] == [s[2] for s in times], "picture boundaries differ"
+        else:
+            assert times == stamps, "buffer boundaries, PTS or DTS differ"
         del data, check
-        samples = {name: [] for name in NAMES}
+        samples = {name: [] for name in names}
         for i in range(ROUNDS):
-            for name in (NAMES if i % 2 == 0 else NAMES[::-1]):
+            for name in (names if i % 2 == 0 else names[::-1]):
                 elapsed, count, _, _ = pipeline(path, name, block, push, False)
                 assert count == expected
                 samples[name].append(mib / elapsed)
@@ -95,4 +107,9 @@ def main(path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if len(sys.argv) == 3 and sys.argv[1] == "--video":
+        main(sys.argv[2], video=True)
+    elif len(sys.argv) == 2:
+        main(sys.argv[1])
+    else:
+        sys.exit("usage: pipelines.py INPUT.ts | --video INPUT.m2v")

@@ -15,7 +15,8 @@ Die [Befehle zum Wiederholen](#wiederholen) stehen am Ende.
 
 Linux x86-64, Core i9-13900H, ein logischer Prozessor (CPU 2), Rust 1.100.1
 im Release-Profil, GStreamer 1.28.2. Die Eingaben wurden mit GStreamer erzeugt.
-Die Raten in MiB/s beziehen sich auf alle TS-Eingabebytes. Es sind lokale
+Die Raten in MiB/s beziehen sich beim Demuxer auf TS-Bytes und beim
+Videoparser auf die Bytes des Elementarstroms. Es sind lokale
 Mediane. Takt, Systemlast, Paketgrößen und TS-Inhalt beeinflussen die Werte.
 
 | Teststrom | TS-Bytes | Video-Bytes | PES | Eigenschaften |
@@ -267,6 +268,34 @@ GStreamer-Puffer, Segmentabbildung und Pad-Kommunikation entfallen.
   steht außerhalb der Tabelle. Eine Ursache in der Bibliothek ist damit
   noch nicht nachgewiesen.
 
+## M4 im Vergleich mit mpegvideoparse
+
+Der [Videoparser](../src/video.rs) sucht acht mögliche Startcodepositionen
+pro Schritt und überprüft jeden Treffer am Originalpuffer. Der Zustand
+belegt hier 160 Bytes. Die Eingabe bleibt beim Aufrufer. Der
+[Kernbenchmark](../benches/video.rs) prüft vor der Messung die Anzahl der
+Bildstartcodes und die vollständig verbrauchte Eingabe.
+
+| 16 KiB pro Eingabe | A | B |
+| --- | ---: | ---: |
+| Rust-Kern im Speicher, MiB/s | 7.568 | 2.846 |
+| `rsmpeg2videoparse` in GStreamer, MiB/s | 1.905 | 1.315 |
+| `mpegvideoparse` in GStreamer, MiB/s | 1.742 | 1.144 |
+| Median der paarweisen Durchsatzänderung | +10,0 % | +13,9 % |
+| Prozess mit `rsmpeg2videoparse`, maximale RSS in KiB | 11.540 | 11.556 |
+| Prozess mit `mpegvideoparse`, maximale RSS in KiB | 12.148 | 11.996 |
+
+Die [Dateipipeline](pipelines.py) erzwingt Push-Betrieb und endet bei
+`fakesink`. Vor der Zeitmessung müssen alle 1.500 bzw. 750 Bildgrenzen
+übereinstimmen und beide Ausgaben bytegenau der Eingabe entsprechen.
+Der Durchsatz ist der Median aus 15 Runden, mit wechselnder Reihenfolge
+der Elemente. Die prozentuale Änderung wird für jedes Paar einzeln
+berechnet. Die RSS-Werte sind Mediane der Prozessmaxima aus neun
+[getrennten Läufen](variants.py). Sie enthalten auch GStreamer und die
+Laufzeitbibliotheken. Der Test umfasst weder TS-Demuxing noch Decodierung.
+Die Elementarstromdateien enthalten keine PES-Zeitstempel. Diese prüft der
+[separate Decodertest](../gstreamer/tests/reference.rs).
+
 ## Videodecoder
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen
@@ -316,6 +345,9 @@ for clip in a b; do
     filesink location="$work/$clip.m2v"
   taskset -c 2 "$bin/mpeg2-comparison" "$work/$clip.ts" "$work/$clip.m2v"
   taskset -c 2 "$bin/examples/push" "$work/$clip.ts"
+  MPEG2_VIDEO_SAMPLE="$work/$clip.m2v" taskset -c 2 cargo bench --locked --bench video
+  taskset -c 2 python3 benchmarks/pipelines.py --video "$work/$clip.m2v"
+  taskset -c 2 python3 benchmarks/variants.py --video-rss "$work/$clip.m2v" target/release
 done
 taskset -c 2 python3 benchmarks/pipelines.py "$work/a.ts"
 gst-launch-1.0 -q filesrc location="$work/a.m2v" ! mpegvideoparse ! \

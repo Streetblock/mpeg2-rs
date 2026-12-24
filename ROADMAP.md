@@ -1,8 +1,9 @@
 # Roadmap für mpeg2-rs
 
-**Stand 24. Dezember 2026.** Unser eigener Demuxer trennt in GStreamer die
-Video- und Audiospuren einer Aufnahme. Als Nächstes ersetzen wir den
-Videoparser und danach den Decoder. Sobald die Bildrekonstruktion stimmt,
+**Stand 24. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
+Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
+codierten Bilder an einen vorhandenen Decoder. Als Nächstes beginnen wir
+mit der Decodierung von I-Bildern. Sobald die Bildrekonstruktion stimmt,
 nutzen wir sie auch im Encoder. Der TS-Muxer kann parallel entstehen.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
@@ -20,8 +21,8 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M2 · umgesetzt | Programme auswählen und Elementarströme mit Zeitstempeln ausgeben | M1 |
 | M3 · umgesetzt | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
 | M3.1 · umgesetzt | TS-Paketfolgen gemeinsam verarbeiten und den Durchsatz des Demuxers messen | M3 |
-| M4 · als Nächstes | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
-| M5 | Video decodieren und in GStreamer anzeigen | M4 |
+| M4 · umgesetzt | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
+| M5 · als Nächstes | Video decodieren und in GStreamer anzeigen | M4 |
 | M6 | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
 | M7 | Video- und Audiospuren in TS verpacken | M2 und M3, parallel zu M4–M6 |
 | M8 | Durchgängige Aufnahme und Wiedergabe für MP@ML freigeben | M3–M7 |
@@ -146,21 +147,39 @@ Vor allgemeinen Leistungsaussagen sind weitere Live- und Mehrprogrammtests nöti
 
 ### M4 · Videoparser
 
-Einen begrenzten Bitleser und eine Startcodesuche entwickeln. Sequenz,
-Bildgruppe (GOP), Bild, Erweiterungen und Slices lesen. Bildgrenzen können
-mitten in einem PES liegen. Auflösung, Pixelseitenverhältnis, Bildrate,
-Profil, Farbinformationen und Halbbildreihenfolge weitergeben. Den Parser
-über [`GstBaseParse`](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
-anbinden.
+Der [Videoparser](src/video.rs) findet Bildgrenzen unabhängig von PES und
+Eingabepuffern. Der [Bitleser](src/video/syntax.rs) prüft die Header von
+Sequenz, Bildgruppe, Bild und Slices sowie die Sequenz-, Anzeige- und
+Bildcodierungserweiterungen. Der Aufrufer hält die Eingabe bis zur Ausgabe
+oder Verwerfung. Pro Bild gelten höchstens 16 MiB und vier weitere Bytes
+für die Startcodesuche. Der Kern benötigt weder Heap noch `std`.
+
+[`rsmpeg2videoparse`](gstreamer/src/video.rs) nutzt
+[`GstBaseParse`](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
+für Pufferung und Ausgabe. Es meldet Auflösung, Pixelseitenverhältnis,
+Bildrate, Interlace-Modus und bekannte Profil-, Level- und Farbangaben.
+Halbbilder und Wiederholungen beeinflussen Flags und Dauer. Der Parser
+braucht Sequenzheader im Datenstrom und unterstützt keine skalierbaren
+Sequenzen. Er prüft die Bildabgrenzung und die Slice-Header. Abbrüche
+mitten in einem Makroblock kann erst der Decoder zuverlässig erkennen.
 
 **Abnahme für M4**
 
-Der eigene Parser ersetzt [`mpegvideoparse`](https://gstreamer.freedesktop.org/documentation/videoparsersbad/mpegvideoparse.html)
-vor einem vorhandenen Decoder. Geteilte Startcodes, mehrere Bilder pro
-Eingabe, das letzte Bild ohne folgenden Startcode und ein Auflösungswechsel
-funktionieren. Die Ausgabe meldet `parsed=true` nur für vollständig
-abgegrenzte Einheiten. Unbekannte Erweiterungen bringen die Suche nicht aus
-dem Takt.
+Der [Referenztest](gstreamer/tests/reference.rs) tauscht im zweiten Schritt allein
+[`mpegvideoparse`](https://gstreamer.freedesktop.org/documentation/videoparsersbad/mpegvideoparse.html)
+vor `avdec_mpeg2video` aus. Bei 25 I-, P- und B-Bildern stimmen I420-Daten
+und Präsentationszeiten überein. Auch zwei Zeitsprünge und 50 Bilder
+aus einem Live-Strom stimmen mit der Referenz überein.
+Weitere 16 Bilder mit einem Wechsel von
+192 × 128 auf 192 × 160 liefern bei sieben Bytes pro Eingabe dieselben
+Pixel, auch am Dateiende ohne Sequenzendcode.
+
+Die [Kerntests](tests/video.rs) und [Plugin-Tests](gstreamer/tests/video_parse.rs)
+prüfen geteilte Startcodes, mehrere Bilder pro Eingabe, unbekannte
+Erweiterungen, beschädigte Header, Zeitstempel an der Bildgrenze und Flush.
+Nur abgegrenzte Bilder mit den Pflichterweiterungen und mindestens einem
+Slice gelangen als `parsed=true` zum Decoder. Der [Messbericht](benchmarks/README.md)
+vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 
 ### M5 · Decoder bis Main Profile @ Main Level
 
@@ -298,14 +317,19 @@ cargo run --locked --quiet --example pids < "$work/clip.ts"
 cargo build --locked -p gst-plugin-mpeg2rs
 export GST_PLUGIN_PATH_1_0="$PWD/target/debug${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}"
 gst-inspect-1.0 rsmpeg2tsdemux
+gst-inspect-1.0 rsmpeg2videoparse
 gst-launch-1.0 -q filesrc location="$work/clip.ts" ! tsdemux ! \
   mpegvideoparse ! avdec_mpeg2video ! video/x-raw,format=I420 ! \
   filesink location="$work/ref.yuv"
 test "$(wc -c < "$work/ref.yuv")" -eq 3801600
 gst-launch-1.0 -q filesrc location="$work/clip.ts" ! rsmpeg2tsdemux ! \
   mpegvideoparse ! avdec_mpeg2video ! video/x-raw,format=I420 ! \
+  filesink location="$work/demux.yuv"
+cmp "$work/ref.yuv" "$work/demux.yuv"
+gst-launch-1.0 -q filesrc location="$work/clip.ts" ! rsmpeg2tsdemux ! \
+  rsmpeg2videoparse ! avdec_mpeg2video ! video/x-raw,format=I420 ! \
   filesink location="$work/rust.yuv"
-cmp "$work/ref.yuv" "$work/rust.yuv"
+cmp "$work/demux.yuv" "$work/rust.yuv"
 ```
 
 Der lokale Referenzlauf mit GStreamer 1.28.2 lieferte 25 Bilder

@@ -7,6 +7,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 const FRAMES: usize = 25;
 const FRAME_BYTES: usize = 352 * 288 * 3 / 2;
 const ELEMENT: &str = "rsmpeg2tsdemux";
+const PARSER: &str = "rsmpeg2videoparse";
 
 struct Fixture {
     dir: PathBuf,
@@ -51,41 +52,47 @@ impl Fixture {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    fn decode(&self, element: &str) -> Vec<u64> {
+    fn decode(&self, source: &str, parser: &str, label: &str, raw_caps: &str) -> Vec<u64> {
         // A message per decoded frame associates its presentation timestamp
         // with the exact bytes on disk, even when the decoder reorders B-frames.
         let messages = self.run(
             "gst-launch-1.0",
             &format!(
-                "-m filesrc location=clip.ts ! {element} ! mpegvideoparse !
-                avdec_mpeg2video ! video/x-raw,format=I420,width=352,height=288,framerate=25/1 !
-                multifilesink post-messages=true location={element}-%02d.yuv"
+                "-m {source} ! {parser} ! video/mpeg,mpegversion=2,parsed=true !
+                avdec_mpeg2video ! {raw_caps} !
+                multifilesink post-messages=true location={label}-%02d.yuv"
             ),
         );
         let mut pts = Vec::new();
         for line in messages.lines().filter(|s| s.contains("GstMultiFileSink,")) {
             let index = pts.len();
-            assert!(line.contains(&format!("filename=(string){element}-{index:02}.yuv,")));
+            assert!(line.contains(&format!("filename=(string){label}-{index:02}.yuv,")));
             let (_, rest) = line.split_once("timestamp=(guint64)").unwrap();
             let timestamp = rest.split_once(',').unwrap().0.parse::<u64>().unwrap();
-            assert_ne!(
-                timestamp,
-                u64::MAX,
-                "missing PTS on {element} frame {index}"
-            );
             pts.push(timestamp);
         }
-        assert_eq!(pts.len(), FRAMES, "unexpected frame count from {element}");
         pts
     }
 
-    fn check_seeks(&self, reference: &[u64]) {
-        gst::init().unwrap();
-        gstmpeg2rs::plugin_register_static().unwrap();
-        let pipeline = gst::parse::launch(
-            "filesrc name=source ! rsmpeg2tsdemux ! mpegvideoparse ! avdec_mpeg2video !
+    fn compare_pixels(&self, reference: &str, actual: &str, sizes: &[usize]) {
+        for (index, &size) in sizes.iter().enumerate() {
+            let read = |label: &str| {
+                let frame = fs::read(self.dir.join(format!("{label}-{index:02}.yuv"))).unwrap();
+                assert_eq!(frame.len(), size, "{label} frame {index}");
+                frame
+            };
+            assert!(
+                read(reference) == read(actual),
+                "different pixels in {actual} frame {index}"
+            );
+        }
+    }
+
+    fn check_seeks(&self, reference: &[u64], parser: &str) {
+        let pipeline = gst::parse::launch(&format!(
+            "filesrc name=source ! rsmpeg2tsdemux ! {parser} ! avdec_mpeg2video !
              video/x-raw,format=I420 ! fakesink name=out",
-        )
+        ))
         .unwrap()
         .downcast::<gst::Pipeline>()
         .unwrap();
@@ -130,12 +137,14 @@ impl Fixture {
 #[ignore = "requires the built plugin, GStreamer tools, MPEG-2 plugins and libav"]
 fn compares_decoded_frames_and_presentation_timestamps() {
     let fixture = Fixture::new("video");
-    let details = fixture.run("gst-inspect-1.0", ELEMENT);
-    assert!(
-        details.contains(fixture.library.to_str().unwrap()),
-        "expected the locally built plugin at {:?}, got {details}",
-        fixture.library
-    );
+    for name in [ELEMENT, PARSER] {
+        let details = fixture.run("gst-inspect-1.0", name);
+        assert!(
+            details.contains(fixture.library.to_str().unwrap()),
+            "expected the locally built plugin at {:?}, got {details}",
+            fixture.library
+        );
+    }
     fixture.run(
         "gst-launch-1.0",
         "-q videotestsrc num-buffers=25 pattern=ball !
@@ -143,29 +152,71 @@ fn compares_decoded_frames_and_presentation_timestamps() {
         mpeg2enc format=3 b-per-refframe=2 ! mpegvideoparse !
         mpegtsmux ! filesink location=clip.ts",
     );
-    let reference = fixture.decode("tsdemux");
-    let actual = fixture.decode(ELEMENT);
-    assert_eq!(actual, reference, "decoded PTS differ from tsdemux");
-    for index in 0..FRAMES {
-        let read = |element: &str| {
-            let path = fixture.dir.join(format!("{element}-{index:02}.yuv"));
-            let bytes = fs::read(path).unwrap();
-            assert_eq!(bytes.len(), FRAME_BYTES, "{element} frame {index}");
-            bytes
-        };
-        assert!(
-            read(ELEMENT) == read("tsdemux"),
-            "different pixels in frame {index}"
+    let caps = "video/x-raw,format=I420,width=352,height=288,framerate=25/1";
+    let reference = fixture.decode(
+        "filesrc location=clip.ts ! tsdemux",
+        "mpegvideoparse",
+        "tsdemux",
+        caps,
+    );
+    assert_eq!(reference.len(), FRAMES);
+    assert!(!reference.contains(&u64::MAX), "missing reference PTS");
+    // Replace one element at a time, keeping the decoder and clip fixed.
+    let source = "filesrc location=clip.ts ! rsmpeg2tsdemux";
+    let demuxed = fixture.decode(source, "mpegvideoparse", ELEMENT, caps);
+    assert_eq!(demuxed, reference, "decoded PTS differ from tsdemux");
+    fixture.compare_pixels("tsdemux", ELEMENT, &[FRAME_BYTES; FRAMES]);
+    let parsed = fixture.decode(source, PARSER, PARSER, caps);
+    assert_eq!(parsed, demuxed, "decoded PTS differ from mpegvideoparse");
+    fixture.compare_pixels(ELEMENT, PARSER, &[FRAME_BYTES; FRAMES]);
+
+    gst::init().unwrap();
+    gstmpeg2rs::plugin_register_static().unwrap();
+    for parser in ["mpegvideoparse", PARSER] {
+        fixture.check_seeks(&reference, parser);
+    }
+}
+
+#[test]
+#[ignore = "requires the built plugin, GStreamer tools, avenc_mpeg2video, mpegvideoparse and libav"]
+fn resolution_change_and_drain_without_sequence_end() {
+    let fixture = Fixture::new("resolution");
+    // Intra sequences avoid delayed reference pictures across the switch.
+    let mut stream = Vec::new();
+    let mut sizes = Vec::new();
+    for height in [128, 160] {
+        fixture.run(
+            "gst-launch-1.0",
+            &format!(
+                "-q videotestsrc num-buffers=8 pattern=ball !
+                 video/x-raw,format=I420,width=192,height={height},framerate=25/1 !
+                 avenc_mpeg2video max-bframes=0 gop-size=1 ! filesink location=part.m2v"
+            ),
+        );
+        let bytes = fs::read(fixture.dir.join("part.m2v")).unwrap();
+        stream.extend_from_slice(bytes.strip_suffix(&[0, 0, 1, 0xb7]).unwrap_or(&bytes));
+        sizes.extend([192 * height * 3 / 2; 8]);
+    }
+    fs::write(fixture.dir.join("switch.m2v"), stream).unwrap();
+    // Force push scheduling so the parser cannot override the small blocks.
+    let source = "filesrc location=switch.m2v blocksize=7 ! tee pull-mode=never !
+                  video/mpeg,mpegversion=2,systemstream=false";
+    for parser in ["mpegvideoparse", PARSER] {
+        assert_eq!(
+            fixture
+                .decode(source, parser, parser, "video/x-raw,format=I420")
+                .len(),
+            sizes.len()
         );
     }
-    fixture.check_seeks(&reference);
+    fixture.compare_pixels("mpegvideoparse", PARSER, &sizes);
 }
 
 #[test]
 #[ignore = "requires the built plugin, GStreamer tools, MPEG-2 plugins and libav"]
 fn live_input_matches_the_same_transport_stream_decoded_from_disk() {
     let fixture = Fixture::new("live");
-    // Both branches receive the very same encoded bytes. The recording
+    // All branches receive the very same encoded bytes. The recording
     // lets the file-based reference run independently of encoder latency.
     fixture.run(
         "gst-launch-1.0",
@@ -173,8 +224,11 @@ fn live_input_matches_the_same_transport_stream_decoded_from_disk() {
          video/x-raw,format=I420,width=352,height=288,framerate=25/1 !
          mpeg2enc format=3 b-per-refframe=2 ! mpegvideoparse ! mpegtsmux ! tee name=t
          t. ! queue ! filesink location=live.ts
-         t. ! queue ! rsmpeg2tsdemux ! mpegvideoparse ! avdec_mpeg2video !
-         video/x-raw,format=I420 ! filesink location=live.yuv",
+         t. ! queue ! rsmpeg2tsdemux ! tee name=v
+         v. ! queue ! mpegvideoparse ! avdec_mpeg2video !
+         video/x-raw,format=I420 ! filesink location=live.yuv
+         v. ! queue ! rsmpeg2videoparse ! avdec_mpeg2video !
+         video/x-raw,format=I420 ! filesink location=parsed.yuv",
     );
     fixture.run(
         "gst-launch-1.0",
@@ -184,4 +238,5 @@ fn live_input_matches_the_same_transport_stream_decoded_from_disk() {
     let actual = fs::read(fixture.dir.join("live.yuv")).unwrap();
     assert_eq!(actual.len(), 50 * FRAME_BYTES);
     assert!(actual == fs::read(fixture.dir.join("reference.yuv")).unwrap());
+    assert!(actual == fs::read(fixture.dir.join("parsed.yuv")).unwrap());
 }
