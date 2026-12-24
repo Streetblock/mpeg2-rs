@@ -83,6 +83,21 @@ pub(super) fn reconstruct(
     idct(block)
 }
 
+// H.262 §§7.4.2.3–7.4.4. Non-intra blocks code all 64 coefficients
+// alike, including position zero. The offset has the sign of the level.
+// (2 * 2047 + 1) * 255 * 112 fits in i32. Division truncates toward zero.
+pub(super) fn residual(block: &mut [i32; 64], matrix: &[u8; 64], scale: i32) -> [i16; 64] {
+    let mut parity = 0;
+    for (level, &weight) in block.iter_mut().zip(matrix) {
+        let odd = 2 * *level + level.signum();
+        *level = (odd * i32::from(weight) * scale / 32).clamp(-2048, 2047);
+        parity ^= *level;
+    }
+    block[63] ^= 1 ^ (parity & 1);
+    // Keep signed differences until the prediction has been added.
+    idct_samples(block, |v| v.clamp(-256, 255) as i16)
+}
+
 // One axis of Annex A's separable IDCT. Constants are
 // round(2^23 * cos(k * pi / 16) / 2), k = 1..7. The DC multiplier
 // equals C4. Reflection about the centre changes only the odd terms.
@@ -118,19 +133,22 @@ fn axis([a, b, c, d, e, f, g, h]: [i64; 8]) -> [i64; 8] {
 }
 
 fn idct(block: &[i32; 64]) -> [u8; 64] {
+    idct_samples(block, |v| v.clamp(0, 255) as u8)
+}
+
+fn idct_samples<T: Copy + Default>(block: &[i32; 64], convert: impl Fn(i64) -> T) -> [T; 64] {
     // Each axis sums eight products with multipliers below 2^22.
     // Magnitudes after both axes stay below 2048 * (8 * 2^22)^2 = 2^61.
     let mut rows = [[0_i64; 8]; 8];
     for (out, row) in rows.iter_mut().zip(block.as_chunks::<8>().0) {
         *out = axis(row.map(i64::from));
     }
-    let mut samples = [0; 64];
+    let mut samples = [T::default(); 64];
     for x in 0..8 {
         let column = axis(core::array::from_fn(|y| rows[y][x]));
         for (y, value) in column.into_iter().enumerate() {
-            // Round once after both passes. Negative values clip to zero
-            // for intra output, including negative half-integers.
-            samples[y * 8 + x] = ((value + (1 << 45)) >> 46).clamp(0, 255) as u8;
+            // Round once after both passes.
+            samples[y * 8 + x] = convert((value + (1 << 45)) >> 46);
         }
     }
     samples
@@ -201,6 +219,23 @@ mod tests {
         block[1] = 64;
         for &row in idct(&block).as_chunks::<8>().0 {
             assert_eq!(row, [139, 137, 134, 130, 126, 122, 119, 117]);
+        }
+    }
+
+    #[test]
+    fn inter_dequantisation_preserves_sign_and_zero_before_mismatch() {
+        let mut block = [0; 64];
+        block[..5].copy_from_slice(&[-2, 0, 1, -1, 2]);
+        residual(&mut block, &[31; 64], 1);
+        assert_eq!(&block[..5], &[-4, 0, 2, -2, 4]);
+        assert_eq!(block[63], 1);
+        for sign in [-1, 1] {
+            let mut block = [0; 64];
+            block[0] = sign * 2;
+            assert_eq!(residual(&mut block, &[16; 64], 16), [sign as i16 * 5; 64]);
+            block[0] = sign * 2047;
+            residual(&mut block, &[255; 64], 112);
+            assert_eq!(block[0], if sign < 0 { -2048 } else { 2047 });
         }
     }
 

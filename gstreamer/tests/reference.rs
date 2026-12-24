@@ -100,7 +100,13 @@ impl Fixture {
         }
     }
 
-    fn compare_intra(&self, source: &str, reference: &str, sizes: &[usize]) -> Vec<u64> {
+    fn compare_i420(
+        &self,
+        source: &str,
+        reference: &str,
+        sizes: &[usize],
+        max_error: u8,
+    ) -> Vec<u64> {
         let pts = self.decode_with(source, PARSER, DECODER, DECODER, "video/x-raw,format=I420");
         assert_eq!(pts.len(), sizes.len());
         for (index, &size) in sizes.iter().enumerate() {
@@ -109,13 +115,23 @@ impl Fixture {
             let actual = read(DECODER);
             assert_eq!(expected.len(), size);
             assert_eq!(actual.len(), size);
-            // These clips have tightly packed I420. The two integer IDCTs
-            // can round differently. This is a regression bound for these
-            // fixtures, separate from a conformance test.
-            for (offset, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+            // These clips have tightly packed I420. Differences in integer
+            // IDCT rounding can carry over into later predicted pictures.
+            // Bound the peak and the mean for every plane of every frame.
+            // These local regression limits do not establish conformance.
+            let c = size / 6;
+            for (plane, range) in [("Y", 0..4 * c), ("Cb", 4 * c..5 * c), ("Cr", 5 * c..size)] {
+                let mut sum = 0usize;
+                let mut peak = 0;
+                for (&a, &b) in actual[range.clone()].iter().zip(&expected[range.clone()]) {
+                    let error = a.abs_diff(b);
+                    sum += usize::from(error);
+                    peak = peak.max(error);
+                }
                 assert!(
-                    a.abs_diff(b) <= 1,
-                    "frame {index}, sample {offset}: {a} versus {b}"
+                    peak <= max_error && sum * 10 <= range.len(),
+                    "frame {index}, {plane}: peak {peak}, mean {}",
+                    sum as f64 / range.len() as f64
                 );
             }
         }
@@ -244,7 +260,7 @@ fn resolution_change_and_drain_without_sequence_end() {
         );
     }
     fixture.compare_pixels("mpegvideoparse", PARSER, &sizes);
-    fixture.compare_intra(source, PARSER, &sizes);
+    fixture.compare_i420(source, PARSER, &sizes, 1);
 }
 
 #[test]
@@ -278,7 +294,56 @@ fn intra_decoder_matches_libav_pixels_and_timestamps() {
                 .windows(2)
                 .all(|p| p[0].checked_add(40_000_000) == Some(p[1]))
         );
-        let actual = fixture.compare_intra(source, "ref", &[w * h * 3 / 2; 12]);
+        let actual = fixture.compare_i420(source, "ref", &[w * h * 3 / 2; 12], 1);
+        assert_eq!(actual, expected, "decoded PTS for {pattern}");
+    }
+}
+
+#[test]
+#[ignore = "requires the built plugin, GStreamer tools, libav, mpegtsmux and mpegvideoparse"]
+fn predicted_pictures_match_libav_across_two_gops() {
+    let fixture = Fixture::new("predicted");
+    for (pattern, w, h, options) in [
+        ("ball motion=sweep", 352, 288, ""),
+        // Moving colour bars cross the visible edges of a padded picture.
+        (
+            "smpte horizontal-speed=3",
+            344,
+            284,
+            "intra-vlc=true alternate-scan=true non-linear-quant=true qmax=28 dc=2",
+        ),
+    ] {
+        fixture.run(
+            "gst-launch-1.0",
+            &format!(
+                "-q videotestsrc num-buffers=50 pattern={pattern} !
+                 video/x-raw,format=I420,width={w},height={h},framerate=25/1 !
+                 avenc_mpeg2video bitrate=5000000 max-bframes=0 gop-size=25
+                 sc-threshold=1000000000 {options} ! tee name=t
+                 t. ! queue ! filesink location=clip.m2v
+                 t. ! queue ! mpegvideoparse ! mpegtsmux ! filesink location=clip.ts"
+            ),
+        );
+        // Check the generated coding types independently of our parser.
+        let es = fs::read(fixture.dir.join("clip.m2v")).unwrap();
+        let types: Vec<_> = es
+            .windows(6)
+            .filter(|s| s.starts_with(&[0, 0, 1, 0]))
+            .map(|s| (s[5] >> 3) & 7)
+            .collect();
+        let mut expected_types = [2; 50];
+        expected_types[0] = 1;
+        expected_types[25] = 1;
+        assert_eq!(types, expected_types);
+        let source = "filesrc location=clip.ts ! rsmpeg2tsdemux";
+        let expected = fixture.decode(source, PARSER, "ref", "video/x-raw,format=I420");
+        assert_eq!(expected.len(), 50);
+        assert!(
+            expected
+                .windows(2)
+                .all(|p| p[0].checked_add(40_000_000) == Some(p[1]))
+        );
+        let actual = fixture.compare_i420(source, "ref", &[w * h * 3 / 2; 50], 3);
         assert_eq!(actual, expected, "decoded PTS for {pattern}");
     }
 }

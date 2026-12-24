@@ -1,4 +1,4 @@
-//! Intra-picture variable-length codes (ITU-T H.262, Annex B).
+//! I- and P-picture variable-length codes (ITU-T H.262, Annex B).
 use super::{Bits, DecodeError};
 
 // Short codes, including EOB, may end exactly at the slice boundary. The
@@ -13,74 +13,182 @@ fn look(bits: &Bits<'_>, width: u8) -> Result<u32, DecodeError> {
 }
 
 // Table B.1 groups increments in descending order within each code length.
+// Zero denotes the address escape. Table B.10 shares codes 1..=33.
+#[inline]
+fn address_code(bits: &mut Bits<'_>) -> Result<u32, DecodeError> {
+    let w = look(bits, 11)?;
+    let (width, inc) = match w {
+        1024.. => (1, 1),
+        512.. => (3, 5 - (w >> 8)),
+        256.. => (4, 7 - (w >> 7)),
+        128.. => (5, 9 - (w >> 6)),
+        96.. => (7, 15 - (w >> 4)),
+        48.. => (8, 21 - (w >> 3)),
+        36.. => (10, 39 - (w >> 1)),
+        24.. => (11, 57 - w),
+        8 => (11, 0),
+        _ if bits.remaining() < 11 => return Err(DecodeError::Truncated),
+        _ => return Err(DecodeError::InvalidVlc),
+    };
+    bits.skip(width)?;
+    Ok(inc)
+}
+
 // An escape contributes 33 and must be followed by another address code.
 pub(super) fn address(bits: &mut Bits<'_>) -> Result<usize, DecodeError> {
     let mut extra = 0usize;
     loop {
-        let w = look(bits, 11)?;
-        let (width, inc) = match w {
-            1024.. => (1, 1),
-            512.. => (3, 5 - (w >> 8)),
-            256.. => (4, 7 - (w >> 7)),
-            128.. => (5, 9 - (w >> 6)),
-            96.. => (7, 15 - (w >> 4)),
-            48.. => (8, 21 - (w >> 3)),
-            36.. => (10, 39 - (w >> 1)),
-            24.. => (11, 57 - w),
-            8 => {
-                bits.skip(11)?;
-                extra = extra.checked_add(33).ok_or(DecodeError::InvalidVlc)?;
-                continue;
-            }
-            _ if bits.remaining() < 11 => return Err(DecodeError::Truncated),
+        let inc = address_code(bits)?;
+        if inc != 0 {
+            return extra
+                .checked_add(inc as usize)
+                .ok_or(DecodeError::InvalidVlc);
+        }
+        extra = extra.checked_add(33).ok_or(DecodeError::InvalidVlc)?;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Modes {
+    pub intra: bool,
+    pub quant: bool,
+    pub forward: bool,
+    pub pattern: bool,
+}
+
+// Tables B.2 and B.3. Flags follow the column order in Annex B, omitting
+// backward motion and scalable modes, which are always zero here.
+pub(super) fn modes(bits: &mut Bits<'_>, is_p: bool) -> Result<Modes, DecodeError> {
+    let (width, quant, forward, pattern, intra) = if is_p {
+        match look(bits, 6)? {
+            32.. => (1, false, true, true, false),
+            16.. => (2, false, false, true, false),
+            8.. => (3, false, true, false, false),
+            6.. => (5, false, false, false, true),
+            4.. => (5, true, true, true, false),
+            2.. => (5, true, false, true, false),
+            1 => (6, true, false, false, true),
+            _ if bits.remaining() < 6 => return Err(DecodeError::Truncated),
             _ => return Err(DecodeError::InvalidVlc),
-        };
-        bits.skip(width)?;
-        return extra
-            .checked_add(inc as usize)
-            .ok_or(DecodeError::InvalidVlc);
-    }
-}
-
-// Table B.2. The only legal types are Intra (1) and Intra, Quant (01).
-pub(super) fn macroblock_quant(bits: &mut Bits<'_>) -> Result<bool, DecodeError> {
-    if bits.read(1)? == 1 {
-        Ok(false)
-    } else if bits.read(1)? == 1 {
-        Ok(true)
+        }
     } else {
-        Err(DecodeError::InvalidVlc)
-    }
+        match look(bits, 2)? {
+            2.. => (1, false, false, false, true),
+            1 => (2, true, false, false, true),
+            _ if bits.remaining() < 2 => return Err(DecodeError::Truncated),
+            _ => return Err(DecodeError::InvalidVlc),
+        }
+    };
+    bits.skip(width)?;
+    Ok(Modes {
+        intra,
+        quant,
+        forward,
+        pattern,
+    })
 }
 
-// H.262 §6.3.17.1 and Table B.10. An intra macroblock in a frame picture
-// may carry a forward vector for error concealment. Its value has no effect
-// on reconstruction of an intact I-picture, but both residuals precede DC.
-pub(super) fn concealment_vector(bits: &mut Bits<'_>, f_code: [u8; 2]) -> Result<(), DecodeError> {
-    for f in f_code {
-        if !(1..=9).contains(&f) {
+// Table B.9 in descending code order by length. Expand all suffixes at
+// compile time. 000000000 is reserved and 000000001 is illegal in 4:2:0.
+static PATTERNS: [(u8, u8); 512] = {
+    let groups: [&[u8]; 7] = [
+        &[60],
+        &[4, 8, 16, 32],
+        &[12, 48, 20, 40, 28, 44, 52, 56, 1, 61, 2, 62],
+        &[24, 36, 3, 63],
+        &[5, 9, 17, 33, 6, 10, 18, 34],
+        &[
+            7, 11, 19, 35, 13, 49, 21, 41, 14, 50, 22, 42, 15, 51, 23, 43, 25, 37, 26, 38, 29, 45,
+            53, 57, 30, 46, 54, 58,
+        ],
+        &[31, 47, 55, 59, 27, 39],
+    ];
+    let mut table = [(0, 0); 512];
+    let mut end = table.len();
+    let mut width = 3;
+    while width <= 9 {
+        let group = groups[width - 3];
+        let mut i = 0;
+        while i < group.len() {
+            let start = end - (1 << (9 - width));
+            while end > start {
+                end -= 1;
+                table[end] = (width as u8, group[i]);
+            }
+            i += 1;
+        }
+        width += 1;
+    }
+    assert!(end == 2);
+    table
+};
+
+pub(super) fn coded_pattern(bits: &mut Bits<'_>) -> Result<u8, DecodeError> {
+    let (width, pattern) = PATTERNS[look(bits, 9)? as usize];
+    if width == 0 {
+        return Err(if bits.remaining() < 9 {
+            DecodeError::Truncated
+        } else {
+            DecodeError::InvalidVlc
+        });
+    }
+    bits.skip(width)?;
+    Ok(pattern)
+}
+
+// H.262 §7.6.3.1. Frame motion vectors and their predictors use half-pels.
+pub(super) fn motion_vector(
+    bits: &mut Bits<'_>,
+    f_code: [u8; 2],
+    mut predictor: [i32; 2],
+) -> Result<[i32; 2], DecodeError> {
+    for (component, code) in predictor.iter_mut().zip(f_code) {
+        if !(1..=9).contains(&code) {
             return Err(DecodeError::InvalidVlc);
         }
-        let length = match look(bits, 11)? {
-            1024.. => 1,
-            512.. => 3,
-            256.. => 4,
-            128.. => 5,
-            96.. => 7,
-            48.. => 8,
-            36.. => 10,
-            24.. => 11,
-            _ => return Err(DecodeError::InvalidVlc),
+        // Table B.10 in Table B.1 order is 0, -1, +1, -2, +2, ..., +16.
+        let index = address_code(bits)?;
+        match index {
+            0 => return Err(DecodeError::InvalidVlc),
+            1 => continue,
+            _ => (),
+        }
+        let size = code - 1;
+        let residual = if size == 0 {
+            0
+        } else {
+            bits.read(size)? as i32
         };
-        bits.skip(length)?;
-        if length != 1 {
-            bits.skip(f - 1)?;
+        let magnitude = (((index / 2) as i32 - 1) << size) + residual + 1;
+        let delta = if index & 1 == 0 {
+            -magnitude
+        } else {
+            magnitude
+        };
+        let limit = 16 << size;
+        // Positive limit is excluded, even before predictor addition.
+        if delta >= limit {
+            return Err(DecodeError::InvalidVlc);
+        }
+        *component += delta;
+        if *component < -limit {
+            *component += 2 * limit;
+        } else if *component >= limit {
+            *component -= 2 * limit;
         }
     }
-    if bits.read(1)? != 1 {
-        return Err(DecodeError::InvalidPicture);
+    Ok(predictor)
+}
+
+// §7.2.2.2. A non-intra block cannot start with EOB. Instead the prefix
+// 1 carries a sign bit for (run 0, level ±1). Other codes use Table B.14.
+pub(super) fn first_coefficient(bits: &mut Bits<'_>) -> Result<(usize, i32), DecodeError> {
+    let prefix = bits.peek(2)?;
+    if prefix >= 0b10 {
+        bits.skip(2)?;
+        return Ok((0, if prefix == 0b10 { 1 } else { -1 }));
     }
-    Ok(())
+    ac(bits, false)?.ok_or(DecodeError::InvalidVlc)
 }
 
 // Tables B.12 and B.13. After the short codes, the size is determined
@@ -279,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn address_groups_escapes_and_intra_types() {
+    fn address_groups_and_escapes() {
         let codes = [
             (1, 1, 1),
             (3, 3, 2),
@@ -301,9 +409,127 @@ mod tests {
         assert_eq!(exact((8 << 12) | (8 << 1) | 1, 23, address), Ok(67));
         assert_eq!(exact(8, 11, address), Err(Truncated));
         assert_eq!(exact(15, 11, address), Err(InvalidVlc)); // MPEG-1 stuffing
-        assert_eq!(exact(1, 1, macroblock_quant), Ok(false));
-        assert_eq!(exact(1, 2, macroblock_quant), Ok(true));
-        assert_eq!(exact(0, 2, macroblock_quant), Err(InvalidVlc));
+    }
+
+    #[test]
+    fn macroblock_modes_and_unassigned_prefixes() {
+        for (is_p, code, width, flags) in [
+            (false, 1, 1, [true, false, false, false]),
+            (false, 1, 2, [true, true, false, false]),
+            (true, 1, 1, [false, false, true, true]),
+            (true, 1, 2, [false, false, false, true]),
+            (true, 1, 3, [false, false, true, false]),
+            (true, 3, 5, [true, false, false, false]),
+            (true, 2, 5, [false, true, true, true]),
+            (true, 1, 5, [false, true, false, true]),
+            (true, 1, 6, [true, true, false, false]),
+        ] {
+            let parse = |b: &mut Bits<'_>| modes(b, is_p);
+            let m = exact(code, width, parse).unwrap();
+            assert_eq!([m.intra, m.quant, m.forward, m.pattern], flags);
+            assert_eq!(exact(code >> 1, width - 1, parse), Err(Truncated));
+        }
+        assert_eq!(exact(0, 2, |b| modes(b, false)), Err(InvalidVlc));
+        assert_eq!(exact(0, 6, |b| modes(b, true)), Err(InvalidVlc));
+    }
+
+    #[test]
+    fn all_420_patterns_are_nonzero_unique_and_prefix_free() {
+        let mut seen = 0u64;
+        // (width, lowest code, highest code, pattern at each endpoint).
+        for (width, low, high, first, last) in [
+            (3, 7, 7, 60, 60),
+            (4, 10, 13, 32, 4),
+            (5, 8, 19, 62, 12),
+            (6, 12, 15, 63, 24),
+            (7, 16, 23, 34, 5),
+            (8, 4, 31, 58, 7),
+            (9, 2, 7, 39, 31),
+        ] {
+            assert_eq!(exact(low, width, coded_pattern), Ok(first));
+            assert_eq!(exact(high, width, coded_pattern), Ok(last));
+            for word in low..=high {
+                let p = exact(word, width, coded_pattern).unwrap();
+                seen |= 1u64 << p;
+                assert_eq!(exact(word >> 1, width - 1, coded_pattern), Err(Truncated));
+            }
+        }
+        assert_eq!(seen, !1u64);
+        assert_eq!(exact(0, 9, coded_pattern), Err(InvalidVlc));
+        assert_eq!(exact(1, 9, coded_pattern), Err(InvalidVlc));
+    }
+
+    #[test]
+    fn signed_motion_codes_residuals_and_wrapping() {
+        // Table B.10 positive codes. Append residuals and a zero y code.
+        let positive = [
+            (2, 3),
+            (2, 4),
+            (2, 5),
+            (6, 7),
+            (10, 8),
+            (8, 8),
+            (6, 8),
+            (22, 10),
+            (20, 10),
+            (18, 10),
+            (34, 11),
+            (32, 11),
+            (30, 11),
+            (28, 11),
+            (26, 11),
+            (24, 11),
+        ];
+        for (index, (prefix, width)) in positive.into_iter().enumerate() {
+            for size in 0..=8 {
+                let f = 1 << size;
+                let limit = 16 * f;
+                for sign in [0, 1] {
+                    for residual in [0, f - 1] {
+                        let word = (((prefix | sign) << size | residual as u32) << 1) | 1;
+                        let len = width + size + 1;
+                        let d = index as i32 * f + 1 + residual;
+                        let delta = if sign == 0 { d } else { -d };
+                        let start = if sign == 0 { limit - 1 } else { -limit };
+                        let parse = |b: &mut Bits<'_>| motion_vector(b, [size + 1, 9], [start, -7]);
+                        if delta == limit {
+                            assert_eq!(exact(word, len, parse), Err(InvalidVlc));
+                            continue;
+                        }
+                        let x = (start + delta + limit).rem_euclid(2 * limit) - limit;
+                        assert_eq!(exact(word, len, parse), Ok([x, -7]));
+                        assert_eq!(exact(word >> 1, len - 1, parse), Err(Truncated));
+                        assert_eq!(exact(word >> 2, len - 2, parse), Err(Truncated));
+                    }
+                }
+            }
+        }
+        // Each component has its own f_code. Bits are 010 1 and 0011 10.
+        assert_eq!(
+            exact(0b0101_001110, 10, |b| motion_vector(b, [2, 3], [0; 2])),
+            Ok([2, -7])
+        );
+        for f in [0, 10, 15] {
+            assert_eq!(
+                exact(3, 2, |b| motion_vector(b, [1, f], [0; 2])),
+                Err(InvalidVlc)
+            );
+        }
+        assert_eq!(
+            exact(8, 11, |b| motion_vector(b, [1; 2], [0; 2])),
+            Err(InvalidVlc)
+        );
+    }
+
+    #[test]
+    fn first_inter_coefficient_cannot_be_eob() {
+        assert_eq!(exact(0b10, 2, first_coefficient), Ok((0, 1)));
+        assert_eq!(exact(0b11, 2, first_coefficient), Ok((0, -1)));
+        assert_eq!(exact(0b0111, 4, first_coefficient), Ok((1, -1)));
+        assert_eq!(exact(1, 1, first_coefficient), Err(Truncated));
+        let escape = (1 << 18) | (63 << 12);
+        assert_eq!(exact(escape | 17, 24, first_coefficient), Ok((63, 17)));
+        assert_eq!(exact(escape, 24, first_coefficient), Err(InvalidVlc));
     }
 
     #[test]

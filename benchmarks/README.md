@@ -356,8 +356,40 @@ mit der Ausgabe von libav verglichen.
 Der Rust-Kern wich bei 1,12 % der Samples um eine Stufe ab. RSS umfasst
 den gesamten Prozess einschließlich Eingabe, Bibliotheken und bei libav
 zusätzlich der vorab aufgebauten GStreamer-Puffer. Der Vergleich misst
-die jeweiligen Ausgabewege auf Intra-Daten. Er sagt nichts über die
-Geschwindigkeit der noch ausstehenden P- und B-Bild-Decodierung aus.
+die jeweiligen Ausgabewege auf Intra-Daten.
+
+### M5b mit I- und P-Bildern
+
+Der [Decodertest](examples/video.rs) verwendet ein horizontal bewegtes
+SMPTE-Testbild bei 352 × 288 und 25 Hz. Der Elementarstrom enthält
+15 I- und 285 P-Bilder in 3.059.504 Bytes. Alle vier Decoder lieferten
+300 Bilder. Für jede Variante liefen drei Prozesse in wechselnder
+Reihenfolge auf CPU 6. Die Tabelle zeigt den Median der drei Ergebnisse.
+Jeder Prozess misst den Durchsatz über sieben Durchläufe und prüft vorab
+alle 45.619.200 sichtbaren I420-Werte gegen libav.
+
+| Decoder | Bilder/s | Größte absolute Abweichung | PSNR | Prozess-RSS, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| libav über GstHarness | 8.553 | 0 | Referenz | 58.840 |
+| mpeg2, Rust-Kern | 6.390 | 3 | 71,30 dB | 14.068 |
+| filmcraft-mpeg2v | 2.693 | 3 | 71,30 dB | 14.064 |
+| oxideav-mpeg12video | 1.787 | 3 | 71,28 dB | 15.184 |
+
+Die CPU-Auslastung lag bei 99 bis 100 % eines logischen Prozessors.
+Der Rust-Kern wich bei 0,48 % der Werte von libav ab. Im separaten
+Zeitlauf brauchte `Decoder::decode` pro P-Bild im Median 152 µs
+(95. Perzentil 178 µs), pro I-Bild 232 µs (95. Perzentil 242 µs).
+Die Zeitmessung beginnt mit einem abgegrenzten Bild im Speicher. Die
+Übertragung in einen GStreamer-Ausgabepuffer gehört beim Rust-Kern
+nicht dazu. Die beiden Bildpuffer belegen hier zusammen 304.128
+Samplebytes. Der Prozess-RSS umfasst auch Eingabedaten und Bibliotheken.
+
+Zur Kontrolle liefen dieselben 150 verrauschten I-Bilder aus M5a mit
+dem vorherigen und dem neuen Rust-Decoder je neunmal auf CPU 6.
+Der Median lag bei 1.256 bzw. 1.264 Bildern/s, der Spitzen-RSS bei
+16.912 bzw. 16.972 KiB. Beide Läufe ergaben dieselbe Anzahl abweichender
+Samples, dieselbe maximale Abweichung und dasselbe PSNR. Die kleine
+Zeitdifferenz liegt innerhalb üblicher Messschwankungen.
 
 ### Vollständige Decoder mit gemischten Bildtypen
 
@@ -382,7 +414,7 @@ Profile, Halbbilder und Mehrkernbetrieb sind eigene Messungen nötig.
 
 Im Projektstamm unter Linux mit Rust, GStreamer samt Entwicklungsdateien,
 GstCheck, libav, den üblichen GStreamer-Plugins und Python mit PyGObject.
-Die folgenden Befehle verwenden CPU 2 und für M5a CPU 6. Die generierten Daten bleiben im
+Die folgenden Befehle verwenden CPU 2 und für M5a und M5b CPU 6. Die generierten Daten bleiben im
 angezeigten temporären Verzeichnis. Andere Encoder-Versionen können
 abweichende Bitströme erzeugen.
 
@@ -432,6 +464,21 @@ gst-launch-1.0 -q filesrc location="$work/intra.m2v" ! mpegvideoparse ! \
 for decoder in mpeg2 avdec filmcraft oxideav; do
   /usr/bin/time -f 'peak_rss_kib=%M' taskset -c 6 "$bin/examples/video" \
     "$decoder" "$work/intra.m2v" "$work/intra.yuv" 7
+done
+
+gst-launch-1.0 -q videotestsrc num-buffers=300 pattern=smpte horizontal-speed=3 ! \
+  video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
+  avenc_mpeg2video bitrate=2000000 max-bframes=0 gop-size=20 ! \
+  filesink location="$work/ip.m2v"
+gst-launch-1.0 -q filesrc location="$work/ip.m2v" ! mpegvideoparse ! \
+  avdec_mpeg2video max-threads=1 ! video/x-raw,format=I420 ! \
+  filesink location="$work/ip.yuv"
+for order in 'mpeg2 avdec filmcraft oxideav' 'avdec oxideav mpeg2 filmcraft' \
+             'filmcraft mpeg2 oxideav avdec'; do
+  for decoder in $order; do
+    /usr/bin/time -f 'peak_rss_kib=%M cpu=%P' taskset -c 6 "$bin/examples/video" \
+      "$decoder" "$work/ip.m2v" "$work/ip.yuv" 7
+  done
 done
 ```
 

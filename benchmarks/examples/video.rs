@@ -1,6 +1,6 @@
 //! Native single-thread comparison. Input, AU splitting and verification are
 //! outside the timing window. All decoders receive the same access units.
-//! The mpeg2 mode requires a stream containing only I-pictures.
+//! The mpeg2 mode requires a stream containing only I- and P-frame pictures.
 #![forbid(unsafe_code)]
 use std::{
     fs::File,
@@ -32,11 +32,11 @@ fn decode(
     let mut counts = Counts::default();
     match mode {
         "mpeg2" => {
-            let mut decoder = mpeg2::video::IntraDecoder::new();
+            let mut decoder = mpeg2::video::Decoder::new();
             for (i, range) in units.iter().enumerate() {
                 let frame = decoder
                     .decode(&es[range.clone()])
-                    .unwrap_or_else(|e| panic!("AU {i} (I-pictures only): {e}"));
+                    .unwrap_or_else(|e| panic!("AU {i} (I/P only): {e}"));
                 // Both dimensions are macroblock-aligned. Check each plane
                 // before comparing its backing buffer directly as I420.
                 for (plane, width, height) in [
@@ -132,6 +132,32 @@ fn decode(
     counts
 }
 
+// A separate pass keeps clock reads and per-picture statistics outside
+// the throughput measurement. Input is already split into access units.
+fn picture_times(es: &[u8], units: &[Range<usize>]) {
+    let mut times = [Vec::new(), Vec::new()];
+    let mut decoder = mpeg2::video::Decoder::new();
+    for range in units {
+        let input = &es[range.clone()];
+        let start = Instant::now();
+        let frame = black_box(decoder.decode(input).unwrap());
+        let elapsed = start.elapsed();
+        times[usize::from(frame.picture.coding_type - 1)].push(elapsed);
+    }
+    for (name, mut samples) in ["I", "P"].into_iter().zip(times) {
+        if samples.is_empty() {
+            continue;
+        }
+        samples.sort_unstable();
+        let n = samples.len();
+        println!(
+            "{name} frames={n} median_us={} p95_us={}",
+            samples[(n - 1) / 2].as_micros(),
+            samples[(n * 95).div_ceil(100) - 1].as_micros(),
+        );
+    }
+}
+
 fn psnr(samples: usize, squared_error: u64) -> f64 {
     10.0 * (255.0 * 255.0 * samples as f64 / squared_error as f64).log10()
 }
@@ -208,4 +234,7 @@ fn main() {
         "iterations={iterations} median_s={median:.6} median_fps={:.2} seconds={seconds:?}",
         counts.frames as f64 / median
     );
+    if mode == "mpeg2" {
+        picture_times(&es, &units);
+    }
 }

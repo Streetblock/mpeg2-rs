@@ -2,8 +2,8 @@
 
 **Stand 24. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
 Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
-codierten Bilder an den Decoder. Für I-Bilder gibt es einen eigenen
-Rust-Decoder. Als Nächstes folgen P-Bilder. Die Bildrekonstruktion
+codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I- und
+P-Bilder. Als Nächstes folgen B-Bilder. Die Bildrekonstruktion
 nutzen wir später auch im Encoder. Der TS-Muxer kann parallel entstehen.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
@@ -186,30 +186,54 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | Schritt | Implementierung | Nachweis |
 | --- | --- | --- |
 | 5a · umgesetzt | I-Bilder, variable Codelängen, DC-Prädiktion, Koeffizienten, Scanreihenfolge, inverse Quantisierung, Mismatch Control und IDCT | Bekannte Blöcke und Intra-Sequenzen gegen Sollwerte prüfen |
-| 5b · als Nächstes | P-Bilder, Bewegungsvektoren, Halbpixelinterpolation, übersprungene Makroblöcke und Referenzbilder | Bewegte Motive und Bildränder ohne zunehmende Abweichungen rekonstruieren |
-| 5c | B-Bilder, bidirektionale Prädiktion, offene und geschlossene GOPs, verzögerte Ausgabe | Bildzahl, Präsentationsreihenfolge und letzte gepufferte Referenz nach Streamende prüfen |
+| 5b · umgesetzt | P-Bilder, Bewegungsvektoren, Halbpixelinterpolation, übersprungene Makroblöcke und Referenzbilder | Bewegte Motive und Bildränder ohne zunehmende Abweichungen rekonstruieren |
+| 5c · als Nächstes | B-Bilder, bidirektionale Prädiktion, offene und geschlossene GOPs, verzögerte Ausgabe | Bildzahl, Präsentationsreihenfolge und letzte gepufferte Referenz nach Streamende prüfen |
 | 5d | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
 
-**Stand von M5a**
+**M5a · I-Bilder**
 
-Der [Intra-Decoder](src/video/intra.rs) verwendet einen wiederverwendbaren
+Der [Intra-Decoder](src/video/decoder.rs) verwendet einen wiederverwendbaren
 Bildpuffer mit getrennten Zeilenabständen und sichtbaren Abmessungen für
-Y, Cb und Cr. Die [VLCs](src/video/intra/vlc.rs) und die
-[Blockrekonstruktion](src/video/intra/transform.rs) folgen H.262, Kapitel 6
+Y, Cb und Cr. Die [VLCs](src/video/decoder/vlc.rs) und die
+[Blockrekonstruktion](src/video/decoder/transform.rs) folgen H.262, Kapitel 6
 und 7 und den Anhängen A und B. Unterstützt sind nicht skalierbare
 4:2:0-Vollbilder mit geraden Abmessungen bis 720 × 576, einschließlich
 Field-DCT innerhalb eines Vollbilds. Einzelne Halbbilder folgen mit M5d.
 
 [`rsmpeg2videodec`](gstreamer/src/decoder.rs) gibt I420 über
 [`GstVideoDecoder`](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
-aus. Es verwirft beschädigte Bilder sowie P- und B-Bilder. Nach einem
-Flush braucht es erneut einen Sequenzheader. Die [Kerntests](tests/intra.rs)
-prüfen unter anderem DC-Prädiktion, Matrixwechsel, fehlende Makroblöcke
-und Wiederanlauf. Die [Referenztests](gstreamer/tests/reference.rs)
+aus. Die [Kerntests](tests/intra.rs) prüfen DC-Prädiktion, Matrixwechsel,
+fehlende Makroblöcke und Wiederanlauf. Die [Referenztests](gstreamer/tests/reference.rs)
 vergleichen drei Intra-Transportströme und einen Auflösungswechsel mit
 libav. Die Zeitstempel der 36 Bilder aus TS stimmen überein. Alle
 geprüften Samplewerte weichen höchstens um eine Stufe ab. Diese lokale
 Regressionsgrenze ist kein allgemeiner Konformitätsnachweis.
+
+**M5b · P-Bilder**
+
+Der [Decoder](src/video/decoder.rs) wechselt zwischen zwei Bildpuffern.
+`IntraDecoder` steht für reine I-Bilder weiter zur Verfügung. Die
+[Bewegungskompensation](src/video/decoder/motion.rs) liest ganz- und
+halbzahlige Positionen aus dem letzten vollständigen Referenzbild.
+Für P-Bilder unterstützt der Decoder Vollbildprädiktion, übersprungene
+Makroblöcke mit Nullvektor und vorzeichenbehaftete Restwerte.
+[Tests](tests/prediction.rs) prüfen unter anderem Prädiktoren an
+Slice-Grenzen, Quantisierungsmatrizen, Bildränder und die Erholung nach
+Referenzverlust. Feldprädiktion und Dual Prime bleiben für M5d offen.
+
+Der [direkte Vergleich](tests/prediction_reference.rs) mit libav prüft
+zwei generierte Sequenzen mit zusammen 6 I- und 114 P-Bildern. Die
+[Plugin-Tests](gstreamer/tests/reference.rs) vergleichen zwei weitere
+Transportströme mit 4 I- und 96 P-Bildern. Alle 100 Präsentationszeitstempel
+stimmten überein. In beiden Vergleichen wich kein sichtbarer Samplewert
+um mehr als zwei Stufen ab. Die Tests begrenzen zusätzlich die mittlere
+absolute Abweichung jeder Ebene jedes Bilds auf 0,10. Die Werte gelten
+für diese Testströme. Der [Messbericht](benchmarks/README.md#videodecoder)
+enthält Durchsatz, Speicherbedarf und Decodierzeiten.
+
+Das Plugin überspringt B-Bilder. Bei einem beschädigten Referenzbild
+oder einer Lücke wartet es auf ein unabhängig decodierbares Bild.
+Nach Flush und Diskontinuität benötigt es einen neuen Sequenzheader.
 
 **Abnahme für M5**
 

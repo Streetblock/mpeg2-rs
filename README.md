@@ -3,8 +3,8 @@
 `mpeg2` is a `no_std` Rust library for MPEG-2 transport streams and video. Read a
 single frame with `Packet` or recover packet boundaries in a byte stream
 with `Synchronizer`. Enable `alloc` to select a program and extract its
-elementary streams with `Demuxer`, or to decode I-pictures with
-`video::IntraDecoder`. Framing an elementary video stream with
+elementary streams with `Demuxer`, or to decode I- and P-pictures with
+`video::Decoder`. Framing an elementary video stream with
 `video::Parser` requires no features. The workspace also provides a
 [GStreamer plugin](#gstreamer-plugin). This project is independent of the MPEG group.
 
@@ -133,19 +133,29 @@ and at least one slice with a valid header and payload bits. Corruption
 inside macroblocks, including truncation mid-block, requires a decoder to
 detect. Scalable sequences are rejected.
 
-## Decode I-pictures
+## Decode I- and P-pictures
 
-Enable `alloc` for [`video::IntraDecoder`](src/video/intra.rs). It accepts
-one complete coded picture per call, with sequence headers in the stream.
-The first implementation supports non-scalable 4:2:0 I-frame pictures with
-even dimensions up to 720 × 576. It handles frame and field DCT within a
-frame. Separate field pictures remain unsupported.
+Enable `alloc` for [`video::Decoder`](src/video/decoder.rs). The development
+version supports non-scalable 4:2:0 frame pictures with even dimensions up
+to 720 × 576. It handles forward frame prediction with half-sample motion,
+skipped macroblocks, and frame or field DCT within a frame. Separate field
+pictures, field prediction, dual prime and B-picture reconstruction remain
+unsupported. The published 0.1.0 release provides `video::IntraDecoder`
+for I-pictures only.
+
+Pass one complete access unit per call in coded order, including its
+leading headers. Start with a sequence header and an independent picture.
+Keep the same decoder across calls.
 
 ```rust
-use mpeg2::video::{DecodeError, IntraDecoder};
+use mpeg2::video::{DecodeError, Decoder};
 
-fn consume(decoder: &mut IntraDecoder, coded: &[u8]) -> Result<(), DecodeError> {
-    let frame = decoder.decode(coded)?;
+fn consume(decoder: &mut Decoder, coded: &[u8]) -> Result<(), DecodeError> {
+    let frame = match decoder.decode(coded) {
+        Ok(frame) => frame,
+        Err(DecodeError::NotIntra) => return Ok(()), // skip B-pictures
+        Err(error) => return Err(error),
+    };
     for plane in [frame.y, frame.cb, frame.cr] {
         for row in plane.rows() {
             assert_eq!(row.len(), plane.width());
@@ -155,21 +165,27 @@ fn consume(decoder: &mut IntraDecoder, coded: &[u8]) -> Result<(), DecodeError> 
 }
 ```
 
-Feed every picture in decoding order. P and B pictures return
-`DecodeError::NotIntra` after applying any matrix updates. The next complete
-I-picture can be decoded independently. Invalid headers require a new
-sequence. Call `reset` after a seek or input discontinuity. A failed
-picture never returns partial pixels. The returned planes borrow a single
-reusable allocation of at most 622,080 sample bytes. Each plane has its
-own stride and visible dimensions. Use `rows()` for packed output or
-`data()` for the underlying macroblock-padded storage.
+The two reusable picture buffers hold up to 622,080 sample bytes each.
+One is read-only during prediction, the other receives the new picture.
+Each plane has its own stride and visible dimensions. Use `rows()` for packed
+output or `data()` for macroblock-padded storage. `IntraDecoder` continues
+to use a single buffer and returns `DecodeError::NotIntra` for both P and B.
+
+Both decoders process matrix updates even when skipping B-pictures. A
+failed reconstruction never returns partial pixels. After losing a
+reference, call `discard_reference()` on `Decoder` if the headers are still
+valid. Inter prediction returns `DecodeError::MissingReference` until an
+independent picture is decoded. This new variant needs a match arm in code
+that previously matched all `DecodeError` variants. After malformed headers,
+a seek or an input change, resume with a sequence header. Call `reset()` on
+a seek or input change.
 
 ## GStreamer plugin
 
 The separate `gst-plugin-mpeg2rs` package builds the `mpeg2rs` plugin. Its
 `rsmpeg2tsdemux` element uses the Rust synchronizer and demuxer.
 `rsmpeg2videoparse` uses the Rust video parser and `rsmpeg2videodec`
-reconstructs I-pictures. All three elements have rank
+reconstructs I- and P-pictures. All three elements have rank
 NONE, so applications can select them explicitly without changing playback in
 other pipelines. The default workspace member is the standalone library.
 
@@ -191,20 +207,22 @@ gst-launch-1.0 filesrc location=recording.ts ! rsmpeg2tsdemux ! \
   rsmpeg2videoparse ! avdec_mpeg2video ! fakesink
 ```
 
-For an intra-only stream use the Rust decoder. This example generates
-25 I-pictures and decodes them to planar I420. The installed libav plugin
+This example generates 50 frames with forward prediction and decodes
+them to planar I420 with the Rust decoder. The installed libav plugin
 provides the encoder.
 
 ```sh
-gst-launch-1.0 -q videotestsrc num-buffers=25 pattern=ball ! \
+gst-launch-1.0 -q videotestsrc num-buffers=50 pattern=ball motion=sweep ! \
   video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
-  avenc_mpeg2video max-bframes=0 gop-size=1 ! rsmpeg2videoparse ! \
+  avenc_mpeg2video max-bframes=0 gop-size=25 ! rsmpeg2videoparse ! \
   rsmpeg2videodec ! video/x-raw,format=I420 ! fakesink sync=false
 ```
 
 The decoder uses [GstVideoDecoder](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
-and accepts `parsed=true`. It drops P and B pictures and damaged or
-unsupported pictures. Use a full decoder for ordinary mixed GOPs.
+and accepts `parsed=true`. It preserves I/P presentation timestamps and
+drops B-pictures. Damaged references and gaps stop prediction until an
+independent frame arrives. Flush and discontinuities require a fresh
+sequence header. Use a full decoder for playback that includes B-pictures.
 
 The parser uses [GstBaseParse](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
 for buffering and draining. It outputs `video/mpeg, mpegversion=2,
@@ -268,13 +286,15 @@ comparison separately.
 ```sh
 cargo test --locked
 cargo test --locked --all-features
-MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra
-cargo test --locked --features alloc --test gstreamer -- --ignored
+MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra --test prediction
+cargo test --locked --features alloc --test gstreamer --test prediction_reference -- --ignored
 ```
 
-The last command requires `gst-launch-1.0`, `mpeg2enc`, `mpegvideoparse`,
-`mpegtsmux` and `tsdemux`. It generates its own clip and compares the
-elementary video bytes and PTS values with GStreamer's demuxer.
+The last command requires `gst-launch-1.0`, `videotestsrc`, `mpeg2enc`,
+`mpegvideoparse`, `mpegtsmux`, `tsdemux` and the GStreamer libav plugin.
+It compares elementary video bytes and PTS with GStreamer's demuxer and
+checks each visible Y, Cb and Cr plane against libav on two generated I/P
+sequences.
 
 For future stream processing, let callers limit buffering.
 Use `alloc` for components that benefit from owned storage, such as reference
@@ -296,7 +316,7 @@ cargo build --locked --lib --no-default-features --target x86_64-pc-windows-msvc
 cargo build --locked --lib --no-default-features --target aarch64-apple-darwin
 ```
 
-Repeat with `--features alloc` to include the demuxer. The final application
+Repeat with `--features alloc` to include the demuxer and decoders. The final application
 must provide an allocator when using that feature. The bare-metal target
 checks that the library builds without `std`. Cross-builds
 do not test runtime behavior. Run native tests on each OS before claiming support.
@@ -350,8 +370,8 @@ demuxer for GStreamer. It covers MPEG-2 video parsing, decoding and encoding
 The library currently extracts a selected program's PES payloads. Some
 section-based stream types are passed through as raw TS payloads. Scrambled
 payloads are reported and discarded. The Rust video parser frames coded
-pictures. The Rust decoder handles I-frame pictures. Motion compensation,
-separate field pictures and video encoding are future work.
+pictures. The Rust decoder handles frame-based I/P prediction. Bidirectional
+prediction, separate field pictures and video encoding are future work.
 
 ## License
 

@@ -8,9 +8,9 @@ mod syntax;
 pub use syntax::*;
 
 #[cfg(feature = "alloc")]
-mod intra;
+mod decoder;
 #[cfg(feature = "alloc")]
-pub use intra::{DecodeError, Frame, IntraDecoder, Plane};
+pub use decoder::{DecodeError, Decoder, Frame, IntraDecoder, Plane};
 
 /// Upper bound on one coded picture, including its leading headers.
 /// This is a resource limit of this implementation, not a syntax limit.

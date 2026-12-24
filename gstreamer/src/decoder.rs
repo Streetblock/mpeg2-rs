@@ -1,14 +1,14 @@
-//! Packetized MPEG-2 intra pictures to raw I420 in a negotiated GstVideoDecoder pool.
-use gst::{FlowError, FlowSuccess, glib};
+//! Packetized MPEG-2 I/P pictures to raw I420 in a negotiated GstVideoDecoder pool.
+use gst::{BufferFlags, FlowError, FlowSuccess, glib};
 use gst_video::{
-    VideoCodecFrame, VideoCodecState, VideoFormat, VideoFrameRef, VideoInfo, prelude::*,
-    subclass::prelude::*, video_codec_state::Readable,
+    VideoCodecFrame, VideoCodecFrameFlags, VideoCodecState, VideoFormat, VideoFrameRef, VideoInfo,
+    prelude::*, subclass::prelude::*, video_codec_state::Readable,
 };
-use mpeg2::video::{DecodeError, IntraDecoder, Sequence};
+use mpeg2::video::{DecodeError, Decoder, Sequence};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 struct Session {
-    decoder: IntraDecoder,
+    decoder: Decoder,
     input: VideoCodecState<'static, Readable>,
     output: Option<(Sequence, VideoInfo)>,
 }
@@ -37,9 +37,9 @@ impl ElementImpl for VideoDec {
     fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
         static METADATA: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
             gst::subclass::ElementMetadata::new(
-                "Rust MPEG-2 intra decoder",
+                "Rust MPEG-2 I/P decoder",
                 "Codec/Decoder/Video",
-                "Decode MPEG-2 I-pictures to I420, skipping predicted pictures",
+                "Decode MPEG-2 I- and P-pictures to I420, skipping B-pictures",
                 "mpeg2-rs contributors",
             )
         });
@@ -78,7 +78,7 @@ impl VideoDecoderImpl for VideoDec {
         input: &VideoCodecState<'static, Readable>,
     ) -> Result<(), gst::LoggableError> {
         *self.session() = Some(Box::new(Session {
-            decoder: IntraDecoder::new(),
+            decoder: Decoder::new(),
             input: input.clone(),
             output: None,
         }));
@@ -90,6 +90,17 @@ impl VideoDecoderImpl for VideoDec {
             session.decoder.reset();
         }
         true
+    }
+
+    fn sink_event(&self, event: gst::Event) -> bool {
+        if let Some(session) = self.session().as_mut() {
+            match event.view() {
+                gst::EventView::StreamStart(_) => session.decoder.reset(),
+                gst::EventView::Gap(_) => session.decoder.discard_reference(),
+                _ => {}
+            }
+        }
+        self.parent_sink_event(event)
     }
 
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
@@ -123,13 +134,23 @@ impl Session {
     ) -> Result<bool, FlowError> {
         let picture = {
             let input = frame.input_buffer().ok_or(FlowError::Error)?;
-            if input.flags().contains(gst::BufferFlags::DISCONT) {
+            if input.flags().contains(BufferFlags::DISCONT) {
                 self.decoder.reset();
+            }
+            // A missing or damaged picture may itself have been a reference.
+            // Wait for an independent picture before accepting predictions.
+            if input
+                .flags()
+                .intersects(BufferFlags::CORRUPTED | BufferFlags::GAP)
+                || frame.flags().contains(VideoCodecFrameFlags::CORRUPTED)
+            {
+                self.decoder.discard_reference();
+                return Ok(false);
             }
             let map = input.map_readable().map_err(|_| FlowError::Error)?;
             match self.decoder.decode(map.as_slice()) {
                 Ok(picture) => picture,
-                Err(DecodeError::NotIntra) => return Ok(false),
+                Err(DecodeError::NotIntra | DecodeError::MissingReference) => return Ok(false),
                 Err(DecodeError::Allocation) => {
                     gst::element_error!(
                         obj,
@@ -144,6 +165,13 @@ impl Session {
                 }
             }
         };
+        // The coded picture determines random access even when upstream did
+        // not supply DELTA_UNIT. The raw I420 output is always self-contained.
+        if picture.picture.coding_type == 1 {
+            frame.set_flags(VideoCodecFrameFlags::SYNC_POINT);
+        } else {
+            frame.unset_flags(VideoCodecFrameFlags::SYNC_POINT);
+        }
         let seq = picture.sequence;
         if self.output.as_ref().is_none_or(|(old, _)| old != &seq) {
             let mut state = obj.set_interlaced_output_state(
