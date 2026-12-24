@@ -17,8 +17,8 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | Etappe | Ergebnis | Voraussetzung |
 | --- | --- | --- |
 | M0 · vorhanden | Einzelnes Paket lesen und PID ermitteln | – |
-| M1 · als Nächstes | TS-Pakete in einem beliebig aufgeteilten Datenstrom finden und prüfen | M0 |
-| M2 | Programme auswählen und Elementarströme mit Zeitstempeln ausgeben | M1 |
+| M1 · umgesetzt | TS-Pakete in einem beliebig aufgeteilten Datenstrom finden und prüfen | M0 |
+| M2 · als Nächstes | Programme auswählen und Elementarströme mit Zeitstempeln ausgeben | M1 |
 | M3 | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
 | M4 | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
 | M5 | Video decodieren und in GStreamer anzeigen | M4 |
@@ -40,28 +40,27 @@ in den Adaptern mit `std`.
 
 ## Ausgangspunkt und nächste Änderungen
 
-[`Packet`](src/ts.rs) prüft Länge und Sync-Byte eines einzelnen 188-, 192-
-oder 204-Byte-Frames und gibt eine Sicht auf dessen 188 TS-Bytes zurück. Der Parser
-prüft keine Parität. Im [Beispiel](examples/pids.rs) erledigt derzeit
-`mpeg-ts` die Synchronisierung. Die [Tests](tests/packets.rs) vergleichen
-alle 65.536 Kombinationen aus PID und drei Flags mit zwei Rust-Bibliotheken.
-Der [Benchmark](README.md#benchmark) misst nur Sync-Prüfung und PID-Zugriff.
+[`Packet`](src/ts.rs) prüft Länge und Sync-Byte und gibt eine Sicht auf das
+TS-Paket zurück. Die [Feldzugriffe](src/ts/fields.rs) prüfen die innere
+Struktur. Der eigene [Synchronisierer](src/ts/sync.rs) erkennt 188-, 192-
+und 204-Byte-Frames. Er meldet Lücken und korrigiert keine Paritätsfehler.
+Die [Tests](tests/sync.rs) prüfen alle Trennstellen der Testströme und den
+Wiederanlauf. Die [Benchmarks](README.md#benchmark) messen PID-Zugriff
+und Synchronisierung getrennt.
 
 ### M1 · Paketparser und Synchronisierung
 
-Die ersten vier Änderungen lassen sich einzeln prüfen und zusammenführen.
-
-- [ ] **Header ergänzen.** Transportfehler, Start einer Nutzdateneinheit,
+- [x] **Header ergänzen.** Transportfehler, Start einer Nutzdateneinheit,
   Priorität, Verschlüsselung, Adaptionsfeldsteuerung und Kontinuitätszähler
   auslesen. Die bisherige Bedeutung von `Packet::parse` beibehalten.
-- [ ] **Nutzdaten abgrenzen.** Adaptionsfeld, PCR und Diskontinuität sicher
+- [x] **Nutzdaten abgrenzen.** Adaptionsfeld, PCR und Diskontinuität sicher
   lesen. Reservierte Werte, ein zu langes Feld, ein Paket ohne Nutzdaten und
   ein leeres Feld getrennt testen. Nur geprüfte Teilbereiche zurückgeben.
-- [ ] **Paketgrenzen finden.** Feste und automatisch erkannte Paketlängen
+- [x] **Paketgrenzen finden.** Feste und automatisch erkannte Paketlängen
   anbieten. Sync-Kandidaten über mehrere Pakete bestätigen. Den Restpuffer
   begrenzen, verworfene Bytes melden und das Verhalten bei kurzen Eingaben
   und am Streamende festlegen.
-- [ ] **Beispiel umstellen.** `pids` auf die eigene Synchronisierung umstellen.
+- [x] **Beispiel umstellen.** [`pids`](examples/pids.rs) auf die eigene Synchronisierung umstellen.
   `mpeg-ts` und `mpeg2ts-reader` als Vergleich in Tests und Benchmarks behalten.
 
 **Abnahme für M1**
@@ -242,7 +241,7 @@ festlegen. Ein reiner PID-Benchmark erlaubt keine Aussage zur Videoleistung.
 
 ## Referenzlauf
 
-Vor M1 im Projektstamm mit Rust und GStreamer ausführbar. Der Lauf erzeugt
+Im Projektstamm mit Rust und GStreamer ausführbar. Der Lauf erzeugt
 einen kurzen Teststrom und liest dessen Paketkennungen mit dem aktuellen
 Rust-Beispiel. Die Videocodierung und -decodierung übernehmen hier vollständig
 die vorhandenen GStreamer-Elemente. Die Dateien bleiben im ausgegebenen

@@ -16,3 +16,7 @@ mpeg2ts-reader = "0.18.2"
 [[bench]]
 name = "pid"
 harness = false
+
+[[bench]]
+name = "sync"
+harness = false

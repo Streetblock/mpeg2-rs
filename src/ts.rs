@@ -2,6 +2,11 @@
 
 use core::fmt;
 
+mod fields;
+mod sync;
+pub use fields::*;
+pub use sync::{FrameFormat, SyncEvent, Synchronizer};
+
 /// A 188-byte transport packet borrowed from a single input frame.
 ///
 /// The frame length selects the layout. M2TS adds a four-byte prefix,
@@ -17,6 +22,7 @@ use core::fmt;
 /// assert_eq!(packet.as_bytes(), &frame[4..]);
 /// # Ok::<(), mpeg2::ts::FrameError>(())
 /// ```
+#[derive(Clone, Copy)]
 pub struct Packet<'a>(&'a [u8; 188]);
 
 impl fmt::Debug for Packet<'_> {

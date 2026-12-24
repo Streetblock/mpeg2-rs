@@ -1,4 +1,3 @@
-use mpeg_ts::resync::{ResyncConfig, TsResync};
 use mpeg2::ts::{FrameError, Packet};
 use mpeg2ts_reader::packet::Packet as ReaderPacket;
 
@@ -59,37 +58,5 @@ fn checks_sync_at_the_layout_specific_offset() {
             Packet::parse(&frame).unwrap_err(),
             FrameError::SyncByte(0x12)
         );
-    }
-}
-
-#[test]
-fn matches_stream_resynchronization_across_chunk_boundaries() {
-    for (prefix, suffix) in [(0, 0), (4, 0), (0, 16)] {
-        let mut bytes = Vec::new();
-        for pid in 1..=12 {
-            bytes.extend_from_slice(&[0; 4][..prefix]);
-            bytes.extend_from_slice(&packet(pid));
-            bytes.extend_from_slice(&[0; 16][..suffix]);
-        }
-        let expected: Vec<_> = bytes
-            .chunks_exact(prefix + 188 + suffix)
-            .map(|frame| Packet::parse(frame).unwrap().as_bytes())
-            .collect();
-
-        for chunk_size in [1, 187, 189, 1316] {
-            let mut resync = TsResync::new(ResyncConfig::standard());
-            let mut actual = Vec::new();
-            for chunk in bytes.chunks(chunk_size) {
-                resync.feed_into(chunk, &mut actual);
-            }
-            resync.finish();
-            actual.extend(resync.take_tail_packets());
-            assert_eq!(
-                actual,
-                expected,
-                "chunk size {chunk_size}, stride {}",
-                prefix + 188 + suffix
-            );
-        }
     }
 }
