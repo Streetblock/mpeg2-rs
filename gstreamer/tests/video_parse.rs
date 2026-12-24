@@ -1,6 +1,6 @@
 //! Parser framing tests. Synthetic headers follow H.262 §6.2. The short
 //! slice bodies are opaque markers. No decoder or reference parser is needed.
-use gst::{Buffer, BufferFlags, ClockTime, Fraction, event};
+use gst::{Buffer, BufferFlags, ClockTime, Fraction, event, prelude::PadExt};
 use gst_check::Harness;
 use std::sync::Once;
 
@@ -45,6 +45,31 @@ fn take(h: &mut Harness, expected: &[u8]) -> Buffer {
     let buf = h.try_pull().expect("missing picture");
     assert_eq!(buf.map_readable().unwrap().as_slice(), expected);
     buf
+}
+
+#[test]
+fn playback_omits_reserved_aspect_ratio_and_renegotiates_known_values() {
+    let mut strict = parser();
+    let mut playback = Harness::new_parse("rsmpeg2videoparse allow-reserved-aspect-ratio=true");
+    playback.set_src_caps_str(CAPS);
+    for code in [2, 8, 15, 0, 3] {
+        let mut unit = [PROGRESSIVE, INTRA, FRAME, SLICE, &[0, 0, 1, 0xb7]].concat();
+        unit[7] = code << 4 | 3;
+        push(&mut strict, &unit);
+        push(&mut playback, &unit);
+        if matches!(code, 2 | 3) {
+            take(&mut strict, &unit);
+        }
+        assert!(strict.try_pull().is_none());
+        if code != 0 {
+            take(&mut playback, &unit);
+            let caps = playback.sinkpad().unwrap().current_caps().unwrap();
+            let s = caps.structure(0).unwrap();
+            assert_eq!(s.get::<i32>("mpegversion").unwrap(), 2);
+            assert_eq!(s.has_field("pixel-aspect-ratio"), code <= 4);
+        }
+        assert!(playback.try_pull().is_none());
+    }
 }
 
 #[test]

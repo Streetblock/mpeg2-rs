@@ -67,8 +67,10 @@ fn run<R: Read>(
     mut reference: Option<Reference<R>>,
     stats: &mut Stats,
 ) -> Result<(), String> {
-    let mut parser = Parser::new();
-    let mut decoder = DisplayDecoder::new();
+    // Measure reconstruction even when the aspect code is reserved. The
+    // separate profile check below still fails the overall verdict.
+    let mut parser = Parser::new().allow_reserved_aspect_ratio();
+    let mut decoder = DisplayDecoder::new().allow_reserved_aspect_ratio();
     let mut offset = 0;
     let mut group = 0;
     let mut last = None;
@@ -169,7 +171,7 @@ fn run<R: Read>(
     Ok(())
 }
 
-fn execute() -> Result<(), String> {
+fn execute() -> Result<ExitCode, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let reference = match args.as_slice() {
         [_] => None,
@@ -215,8 +217,11 @@ fn execute() -> Result<(), String> {
         );
     }
     result?;
+    // Exit 2 lets the batch runner compare pixels even after a profile
+    // violation. A decoding or comparison error above always takes priority.
     if stats.headers != 0 {
-        return Err("input outside selected profile/level bounds".into());
+        eprintln!("input outside selected profile/level bounds");
+        return Ok(ExitCode::from(2));
     }
     println!(
         "{}",
@@ -226,12 +231,12 @@ fn execute() -> Result<(), String> {
             "decode only, no pixel verdict"
         }
     );
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match execute() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -247,6 +252,35 @@ mod tests {
         0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8, 0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0x41, 0x80, 0, 0, 1, 1,
         0x13, 0x34, 0xa5, 0x2a, 0xa2,
     ];
+
+    #[test]
+    fn profile_violations_do_not_hide_reconstruction_errors() {
+        for code in 0..=15 {
+            let mut coded = KEY.to_vec();
+            coded[7] = code << 4 | 3;
+            let mut stats = Stats::default();
+            let result = run::<&[u8]>(&coded, None, &mut stats);
+            assert_eq!(result.is_ok(), code != 0);
+            assert_eq!(stats.frames, usize::from(code != 0));
+            assert_eq!(stats.headers, usize::from(code >= 4));
+        }
+        let mut reserved = KEY.to_vec();
+        reserved[7] = 0x83;
+        let bad = Reference {
+            input: &[0; 384][..],
+            peak: 0,
+            mean: 0.0,
+            failed: None,
+        };
+        let mut stats = Stats::default();
+        assert!(
+            run(&reserved, Some(bad), &mut stats)
+                .unwrap_err()
+                .contains("peak")
+        );
+        assert_eq!((stats.frames, stats.headers), (1, 1));
+    }
+
     #[test]
     fn strict_oracle_rejects_spurious_bytes_and_errors_on_one_small_plane() {
         let mut truth = [[129u8; 256].as_slice(), &[130; 64], &[125; 64]].concat();

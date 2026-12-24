@@ -18,7 +18,15 @@ fn first() -> Vec<u8> {
 
 // Compare absolute spans and metadata, allowing different skip chunk sizes.
 fn scan(data: &[u8], chunk: usize, limit: usize) -> Vec<(usize, AccessUnit)> {
-    let mut parser = Parser::with_limit(limit);
+    scan_with(Parser::with_limit(limit), data, chunk, limit)
+}
+
+fn scan_with(
+    mut parser: Parser,
+    data: &[u8],
+    chunk: usize,
+    limit: usize,
+) -> Vec<(usize, AccessUnit)> {
     let mut pictures = Vec::new();
     let mut offset = 0;
     let mut end = 0;
@@ -47,6 +55,74 @@ fn scan(data: &[u8], chunk: usize, limit: usize) -> Vec<(usize, AccessUnit)> {
     }
     assert_eq!(offset, data.len());
     pictures
+}
+
+#[test]
+fn playback_keeps_reserved_mpeg2_codes_without_reinterpreting_mpeg1() {
+    for code in 0..=15 {
+        let mut data = first();
+        data[7] = code << 4 | 3;
+        let defined = (1..=4).contains(&code);
+        assert_eq!(mpeg2::video::sequence(&data[4..12]).is_ok(), defined);
+        assert_eq!(scan(&data, 1, 1024).len(), usize::from(defined));
+        let mut parser = Parser::with_limit(data.len()).allow_reserved_aspect_ratio();
+        parser.reset();
+        let frames = scan_with(parser, &data, 1, data.len());
+        assert_eq!(frames.len(), usize::from(code != 0), "MPEG-2 code {code}");
+        if let Some((_, unit)) = frames.first() {
+            assert!(unit.mpeg1.is_none());
+            assert_eq!(unit.sequence.aspect_ratio_code, code);
+            assert_eq!(unit.sequence.pixel_aspect_ratio().is_some(), defined);
+        }
+
+        let mut legacy = mpeg1::stream(&mpeg1::IPB);
+        legacy[7] = code << 4 | 3;
+        let strict = scan(&legacy, 3, 1024);
+        let playback = scan_with(
+            Parser::with_limit(1024).allow_reserved_aspect_ratio(),
+            &legacy,
+            1,
+            1024,
+        );
+        assert_eq!(strict, playback, "MPEG-1 code {code}");
+        assert_eq!(strict.is_empty(), matches!(code, 0 | 15));
+    }
+}
+
+#[test]
+fn playback_still_checks_limits_extensions_and_sequence_replacement() {
+    let mut reserved = first();
+    reserved[7] = 0xf3;
+    let mut small = Parser::with_limit(reserved.len() - 1).allow_reserved_aspect_ratio();
+    small.reset();
+    assert!(matches!(
+        small.parse(&reserved, true),
+        Step::Skip {
+            reason: Reject::TooLarge,
+            ..
+        }
+    ));
+    let mut parser = Parser::new().allow_reserved_aspect_ratio();
+    assert!(matches!(parser.parse(&reserved, true), Step::Picture(_)));
+    reserved[SEQ.len() + 7] = 0; // clear the mandatory sequence extension marker
+    assert!(matches!(
+        parser.parse(&reserved, true),
+        Step::Skip {
+            reason: Reject::Header(Error::InvalidMarker),
+            ..
+        }
+    ));
+    let orphan = [INTRA, CODING, SLICE].concat();
+    assert!(matches!(
+        parser.parse(&orphan, true),
+        Step::Skip {
+            reason: Reject::Incomplete,
+            ..
+        }
+    ));
+    assert!(
+        matches!(parser.parse(&first(), true), Step::Picture(u) if u.sequence.pixel_aspect_ratio() == Some((16, 15)))
+    );
 }
 
 #[test]
@@ -277,9 +353,12 @@ fn mutations_preserve_chunk_independence_and_forward_progress() {
         seed ^= seed << 17;
         seed as usize
     };
+    let mut reserved = first();
+    reserved[7] = 0x83;
     let originals = [
         [first().as_slice(), INTRA, CODING, SLICE, END, &first()].concat(),
         [mpeg1::stream(&mpeg1::IPB), mpeg1::stream(&mpeg1::D_ONLY)].concat(),
+        [reserved.as_slice(), INTRA, CODING, SLICE, END, &first()].concat(),
     ];
     for i in 0..cases {
         let mut data = originals[(i / 2) % originals.len()].clone();
@@ -305,11 +384,22 @@ fn mutations_preserve_chunk_independence_and_forward_progress() {
             .map(|pos| (pos, suffix[pos + 3]));
         assert_eq!(start_code(suffix), reference);
         let limit = random() % 140;
-        let expected = scan(&data, data.len(), limit);
-        assert_eq!(
-            scan(&data, 1 + random() % 32, limit),
-            expected,
-            "case {i}, limit {limit}, input {data:02x?}"
-        );
+        let chunk = 1 + random() % 32;
+        for playback in [false, true] {
+            let parser = || {
+                let p = Parser::with_limit(limit);
+                if playback {
+                    p.allow_reserved_aspect_ratio()
+                } else {
+                    p
+                }
+            };
+            let expected = scan_with(parser(), &data, data.len(), limit);
+            assert_eq!(
+                scan_with(parser(), &data, chunk, limit),
+                expected,
+                "case {i}, limit {limit}, playback {playback}, input {data:02x?}"
+            );
+        }
     }
 }

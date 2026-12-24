@@ -77,8 +77,12 @@ pub(super) fn check(seq: Sequence, p: Picture, coded: &[u8]) -> Result<(), &'sta
         Some(0x4a) => LOW,         // MP@LL
         _ => return Err("profile_and_level_indication"),
     };
-    if seq.chroma_format != 1 || !(1..=3).contains(&seq.aspect_ratio_code) {
-        return Err("chroma_format/aspect_ratio_information");
+    if seq.chroma_format != 1 {
+        return Err("chroma_format");
+    }
+    // Table 6-3 defines code 4, but Table 8-5 excludes it from Main.
+    if !(1..=3).contains(&seq.aspect_ratio_code) {
+        return Err("aspect_ratio_information");
     }
     if seq.width > limits.width
         || seq.height > limits.height

@@ -3,8 +3,9 @@
 **Stand 24. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
 Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
 codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I-, P- und
-B-Bilder als Vollbilder oder Halbbildpaare. M5e ergänzt MPEG-1 einschließlich
-reiner D-Bild-Sequenzen. Die [Abnahme für M5](benchmarks/CONFORMANCE.md)
+B-Bilder als Vollbilder oder Halbbildpaare und unterstützt MPEG-1 einschließlich
+reiner D-Bild-Sequenzen. Mit dem optionalen Wiedergabemodus von M5f laufen
+alle 43 regulären Prüfströme durch. Die [Abnahme für M5](benchmarks/CONFORMANCE.md)
 bleibt offen.
 Der Bitwriter für M6 erzeugt bereits die Header
 unserer Testströme. Der TS-Muxer kann parallel entstehen.
@@ -193,6 +194,7 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5c · umgesetzt | B-Bilder, bidirektionale Prädiktion, offene und geschlossene GOPs, verzögerte Ausgabe | Bildzahl, Präsentationsreihenfolge und letzte gepufferte Referenz nach Streamende prüfen |
 | 5d · umgesetzt | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
 | 5e · umgesetzt | MPEG-1 I/P/B und D-Bild-Sequenzen im Kern und Plugin | Eigene Vektoren, GStreamer und lokale Referenzläufe vergleichen |
+| 5f · umgesetzt | Reservierte Seitenverhältnisse optional zulassen, Nullfüllung nach Sequenzende im Plugin behandeln | Alle 16 Codes, I/P/B-Ausgabe und beide Parserpfade prüfen |
 
 **M5a · I-Bilder**
 
@@ -307,16 +309,20 @@ und reine D-Bild-Folgen. Die [Kerntests](tests/mpeg1.rs) und
 Prüfbilder. [Zwei weitere Sequenzen](tests/mpeg1_reference.rs) mit 120
 Bildern prüfen die Bildgrenzen gegen GStreamer und die Ausgabe gegen libav.
 
+**M5f · Wiedergabe und strikte Prüfung**
+
+Der [optionale Wiedergabemodus](README.md#reserved-mpeg-2-aspect-ratios)
+erhält reservierte MPEG-2-Seitenverhältniscodes als unbekannt. Die
+Standardprüfung bleibt strikt. Im [lokalen Vergleich](benchmarks/CONFORMANCE.md#lep-11-im-decodervergleich)
+lieferte der Decoder 1.475 Bilder aus 43 regulären Strömen. Die 1.472
+bisherigen Ausgaben blieben bytegleich. Bei LEP 11 meldet der Prüfer
+weiterhin die Profilverletzung. Der GStreamer-Adapter erhält das letzte
+B-Bild auch mit Nullfüllung hinter dem Sequenzende.
+
 **Abnahme für M5**
 
-Der [lokale Vergleich](benchmarks/CONFORMANCE.md) mit dem MSSG-Decoder
-umfasst jetzt 42 von 43 regulären Strömen und 1.472 Ausgabebilder. Die
-größte Abweichung beträgt eine Stufe. Die sechs MPEG-1-Fälle laufen durch.
-
-1. Das erwartete Verhalten für den reservierten Seitenverhältniscode in
-   LEP 11 klären. Der MPEG-2-Parser weist diesen Code weiterhin zurück.
-2. Den Einstieg bei schrittweiser Intra-Aktualisierung prüfen.
-3. Die anwendbaren Verfahren und Toleranzen je Testvektor sowie die IDCT-
+1. Den Einstieg bei schrittweiser Intra-Aktualisierung prüfen.
+2. Die anwendbaren Verfahren und Toleranzen je Testvektor sowie die IDCT-
    und Puffernachweise abgleichen. Bildzahl, Reihenfolge, Y, Cb und Cr
    je Bild und die Zeitstempel der GStreamer-Ausgabe getrennt prüfen.
 

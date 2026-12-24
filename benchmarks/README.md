@@ -490,6 +490,28 @@ bei 1.316 Byte je Eingabeblock 4.550 und 4.542 MiB/s, bei 16.384 Byte
 5.382 und 5.386 MiB/s. Die [Prüfergebnisse](CONFORMANCE.md) enthalten
 zusätzlich die Vergleiche mit libav und einem separat lizenzierten Filmclip.
 
+### M5f mit optionaler Wiedergabe reservierter Seitenverhältnisse
+
+Im direkten Vergleich mit M5e (`65a0d1e`, Linux x86-64, Rust 1.100.1,
+`-O`) blieben die Größen von `Parser`, `Decoder` und `DisplayDecoder<()>`
+bei 168, 432 und 496 Byte. Die folgende Tabelle zeigt den Median der
+gepaarten Durchsatzänderungen aus zwölf Durchläufen mit wechselnder
+Reihenfolge. Pro Durchlauf haben wir sieben Zeitmessungen der Wiedergabe
+vorab getrennter Bilder auf CPU 6 ausgeführt. Die Prüfsummen blieben gleich.
+
+| Eingabe | M5f strikt gegenüber M5e | M5f mit Wiedergabeoption gegenüber M5e |
+| --- | ---: | ---: |
+| MPEG-2 progressiv, 300 Bilder | −0,61 % | −0,53 % |
+| MPEG-2 mit Zeilensprung, 300 Bilder | −0,70 % | −0,62 % |
+| MPEG-1 progressiv, 60 Bilder | −0,34 % | +0,06 % |
+
+Beim synthetischen [Parsertest](../benches/video.rs) beeinflusste die
+Speicherausrichtung der Startcodesuche die Messung. Wir haben deshalb
+48 Messpaare auf CPU 2 mit je gleicher Ausrichtung ausgewertet. Für
+1.316 und 16.384 Byte je Block lag die Änderung gegenüber M5e in beiden
+Modi innerhalb der Streuung (−1,62 bis −0,16 %). Die Wiedergabeoption
+ließ sich im selben Programm ein- und ausschalten.
+
 ### Frühere Vergleichsmessung mit Teststrom A (nur I-Bilder)
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen

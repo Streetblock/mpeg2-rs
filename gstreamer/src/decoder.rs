@@ -4,8 +4,11 @@ use gst_video::{
     VideoCodecFrame, VideoCodecFrameFlags, VideoCodecState, VideoFormat, VideoFrameRef, VideoInfo,
     prelude::*, subclass::prelude::*, video_codec_state::Readable,
 };
-use mpeg2::video::{DecodeError, DisplayDecoder, Frame, Sequence};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use mpeg2::video::{DecodeError, DisplayDecoder, Frame, MAX_PICTURE_BYTES, Sequence};
+use std::sync::{
+    LazyLock, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
 
 struct Session {
     // GstVideoDecoder retains its own reference to each unfinished frame.
@@ -20,8 +23,16 @@ struct Output {
     next_pts: Option<gst::ClockTime>,
 }
 
-#[derive(Default)]
-pub struct VideoDec(Mutex<Option<Box<Session>>>);
+#[derive(Default, glib::Properties)]
+#[properties(wrapper_type = crate::VideoDec)]
+pub struct VideoDec {
+    session: Mutex<Option<Box<Session>>>,
+    #[property(
+        get, set,
+        builder().mutable_ready().blurb("Decode reserved MPEG-2 aspect codes with square pixels on raw output")
+    )]
+    allow_reserved_aspect_ratio: AtomicBool,
+}
 
 #[glib::object_subclass]
 impl ObjectSubclass for VideoDec {
@@ -30,6 +41,7 @@ impl ObjectSubclass for VideoDec {
     type ParentType = gst_video::VideoDecoder;
 }
 
+#[glib::derived_properties]
 impl ObjectImpl for VideoDec {
     fn constructed(&self) {
         self.parent_constructed();
@@ -71,7 +83,7 @@ impl ElementImpl for VideoDec {
 
 impl VideoDec {
     fn session(&self) -> MutexGuard<'_, Option<Box<Session>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     // GstVideoDecoder serializes frames with its stream lock. Never hold
@@ -118,7 +130,11 @@ impl VideoDecoderImpl for VideoDec {
         let mut session = self.session();
         let next_pts = session.as_ref().and_then(|s| s.output.next_pts);
         *session = Some(Box::new(Session {
-            decoder: DisplayDecoder::new(),
+            decoder: if self.allow_reserved_aspect_ratio.load(Ordering::Relaxed) {
+                DisplayDecoder::new().allow_reserved_aspect_ratio()
+            } else {
+                DisplayDecoder::new()
+            },
             output: Output {
                 input: input.clone(),
                 negotiated: None,
@@ -171,6 +187,19 @@ impl VideoDecoderImpl for VideoDec {
     fn finish(&self) -> Result<FlowSuccess, FlowError> {
         self.drain()
     }
+}
+
+// mpegvideoparse can keep zero stuffing after sequence_end_code (H.262
+// §6.2.2). Never trim a slice or search beyond the size of one field pair.
+fn without_sequence_padding(data: &[u8]) -> &[u8] {
+    if data.len() <= 2 * MAX_PICTURE_BYTES
+        && data.last() == Some(&0)
+        && let Some(end) = data.iter().rposition(|&b| b != 0)
+        && data[..=end].ends_with(&[0, 0, 1, 0xb7])
+    {
+        return &data[..=end];
+    }
+    data
 }
 
 impl Session {
@@ -239,7 +268,8 @@ impl Session {
             // The upstream parser may packetize one field per buffer or
             // bundle both fields under a single system frame number.
             first = self.decoder.pending_field().copied();
-            self.decoder.push(map.as_slice(), id)
+            self.decoder
+                .push(without_sequence_padding(map.as_slice()), id)
         };
         let flow = match decoded {
             Ok(None) => {
@@ -402,10 +432,21 @@ impl Output {
             )?;
             let fraction = |(n, d): (u32, u32)| gst::Fraction::new(n as i32, d as i32);
             let color = seq.color.map(crate::video::colorimetry);
+            // Do not inherit a guessed MPEG-1 ratio from an upstream parser
+            // for a reserved MPEG-2 code. Raw video defaults to square pixels.
+            let par = crate::video::pixel_aspect_ratio(seq).unwrap_or_else(|| {
+                gst::warning!(
+                    gst::CAT_RUST,
+                    obj = obj,
+                    "Unknown MPEG-2 aspect code {}, using square pixels for raw output",
+                    seq.aspect_ratio_code
+                );
+                gst::Fraction::new(1, 1)
+            });
             let info = VideoInfo::builder_from_info(state.info())
                 .fps(fraction(seq.frame_rate))
                 .colorimetry_if_some(color.as_ref())
-                .par_if_some(crate::video::pixel_aspect_ratio(seq))
+                .par(par)
                 // MPEG-1 centres chroma horizontally, MPEG-2 cosites it
                 // with the left luma column (H.262 Annex D.9.4).
                 .chroma_site(if seq.profile_and_level.is_some() {

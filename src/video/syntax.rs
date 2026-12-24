@@ -108,7 +108,8 @@ pub struct Sequence {
     pub width: u16,
     /// Vertical size in lines per frame, even for field pictures.
     pub height: u16,
-    /// H.262 Table 6-3 display aspect code or MPEG-1 pel aspect code.
+    /// Raw H.262 Table 6-3 aspect code or MPEG-1 pel aspect code.
+    /// Values 5–15 are reserved in MPEG-2 and require explicit opt-in.
     pub aspect_ratio_code: u8,
     /// Reduced frame rate as (numerator, denominator).
     pub frame_rate: (u32, u32),
@@ -190,15 +191,28 @@ impl Sequence {
 /// # Ok::<(), mpeg2::video::Error>(())
 /// ```
 pub fn sequence(body: &[u8]) -> Result<Sequence, Error> {
-    sequence_header(body, false).map(|(seq, _)| seq)
+    sequence_header(body, SequenceSyntax::Mpeg2).map(|(seq, _)| seq)
 }
 
-pub(super) fn sequence_header(body: &[u8], mpeg1: bool) -> Result<(Sequence, bool), Error> {
+pub(super) enum SequenceSyntax {
+    Mpeg1,
+    Mpeg2,
+    Mpeg2WithReservedAspect,
+}
+
+pub(super) fn sequence_header(
+    body: &[u8],
+    syntax: SequenceSyntax,
+) -> Result<(Sequence, bool), Error> {
     let mut b = Bits::new(body);
     let width = b.read(12)? as u16;
     let height = b.read(12)? as u16;
     let aspect_ratio_code = b.read(4)? as u8;
-    let max_aspect = if mpeg1 { 14 } else { 4 };
+    let max_aspect = match syntax {
+        SequenceSyntax::Mpeg1 => 14,
+        SequenceSyntax::Mpeg2 => 4,
+        SequenceSyntax::Mpeg2WithReservedAspect => 15,
+    };
     if width == 0 || height == 0 || !(1..=max_aspect).contains(&aspect_ratio_code) {
         return Err(Error::InvalidValue);
     }
@@ -215,7 +229,7 @@ pub(super) fn sequence_header(body: &[u8], mpeg1: bool) -> Result<(Sequence, boo
     };
     let bit_rate_value = b.read(18)?;
     // MPEG-2 can supply the high bits later in the sequence extension.
-    if mpeg1 && bit_rate_value == 0 {
+    if matches!(syntax, SequenceSyntax::Mpeg1) && bit_rate_value == 0 {
         return Err(Error::InvalidValue);
     }
     b.marker()?;

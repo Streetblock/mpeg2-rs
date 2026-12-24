@@ -133,6 +133,112 @@ fn presentation_uses_each_frames_own_pts_and_drains_the_last_reference_once() {
 }
 
 #[test]
+fn playback_ignores_guessed_upstream_par_for_reserved_codes_only() {
+    let mut strict = decoder();
+    let mut playback = Harness::new_parse("rsmpeg2videodec allow-reserved-aspect-ratio=true");
+    playback.set_src_caps_str(
+        "video/mpeg,mpegversion=2,parsed=true,systemstream=false,pixel-aspect-ratio=10000/9157",
+    );
+    for (i, code) in [2, 8, 15, 0, 3].into_iter().enumerate() {
+        let mut unit = low_delay(16);
+        unit[7] = code << 4 | 3;
+        let ms = i as u64 * 40;
+        push(&mut strict, &unit, ms);
+        push(&mut playback, &unit, ms);
+        if matches!(code, 2 | 3) {
+            pull(&mut strict, ms);
+        }
+        assert!(strict.try_pull().is_none());
+        if code != 0 {
+            assert_eq!(pull(&mut playback, ms).map_readable().unwrap()[0], 129);
+            let caps = playback.sinkpad().unwrap().current_caps().unwrap();
+            let par = gst_video::VideoInfo::from_caps(&caps).unwrap().par();
+            assert_eq!(
+                par,
+                match code {
+                    2 => Fraction::new(4, 3),
+                    3 => Fraction::new(16, 9),
+                    _ => Fraction::new(1, 1),
+                }
+            );
+        }
+        assert!(playback.try_pull().is_none());
+    }
+}
+
+#[test]
+fn playback_is_opt_in_at_both_stages_and_keeps_reordered_pictures() {
+    init();
+    let mut h = Harness::new_parse(
+        "rsmpeg2videoparse allow-reserved-aspect-ratio=true ! \
+         rsmpeg2videodec allow-reserved-aspect-ratio=true",
+    );
+    h.set_src_caps_str("video/mpeg,mpegversion=2,systemstream=false,parsed=false");
+    let mut key = intra(16);
+    key[7] = 0x83;
+    push(&mut h, &key, 0);
+    push(&mut h, PREDICTED, 80);
+    let last = [BIDIRECTIONAL, &[0, 0, 1, 0xb7, 0]].concat();
+    push(&mut h, &last, 40);
+    assert!(h.push_event(event::Eos::new()));
+    for (ms, luma) in [(0, 129), (40, 131), (80, 132)] {
+        assert_eq!(pull(&mut h, ms).map_readable().unwrap()[0], luma);
+    }
+    assert!(h.try_pull().is_none());
+}
+
+#[test]
+fn zero_padding_after_sequence_end_preserves_the_final_b_picture() {
+    for padding in [0, 1, 3, 128] {
+        let mut h = decoder();
+        push(&mut h, &intra(16), 0);
+        push(&mut h, PREDICTED, 80);
+        let mut last = BIDIRECTIONAL.to_vec();
+        last.extend([0, 0, 1, 0xb7]);
+        last.resize(last.len() + padding, 0);
+        push(&mut h, &last, 40);
+        assert!(h.push_event(event::Eos::new()));
+        for (ms, luma) in [(0, 129), (40, 131), (80, 132)] {
+            assert_eq!(pull(&mut h, ms).map_readable().unwrap()[0], luma);
+        }
+        assert!(h.try_pull().is_none());
+        assert!(instance(&h).frames().is_empty());
+    }
+}
+
+#[test]
+fn nonzero_data_or_a_partial_prefix_after_sequence_end_still_drops_the_picture() {
+    for tail in [&[7][..], &[0, 7, 0], &[0, 0, 1], &[0, 0, 1, 0]] {
+        let mut h = decoder();
+        let mut coded = low_delay(16);
+        coded.extend([0, 0, 1, 0xb7]);
+        coded.extend_from_slice(tail);
+        push(&mut h, &coded, 0);
+        assert!(h.try_pull().is_none(), "{tail:?}");
+        assert!(instance(&h).frames().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires GStreamer's mpegvideoparse"]
+fn stock_parser_can_include_zero_padding_in_the_last_picture_buffer() {
+    init();
+    let mut h = Harness::new_parse("mpegvideoparse ! rsmpeg2videodec");
+    h.set_src_caps_str("video/mpeg,mpegversion=2,systemstream=false,parsed=false");
+    let mut stream = intra(16);
+    stream.extend_from_slice(PREDICTED);
+    stream.extend_from_slice(BIDIRECTIONAL);
+    stream.extend([0, 0, 1, 0xb7, 0]);
+    h.push(Buffer::from_mut_slice(stream)).unwrap();
+    assert!(h.push_event(event::Eos::new()));
+    for luma in [129, 131, 132] {
+        let out = h.try_pull().expect("missing decoded picture");
+        assert_eq!(out.map_readable().unwrap()[0], luma);
+    }
+    assert!(h.try_pull().is_none());
+}
+
+#[test]
 fn low_delay_frames_are_immediate_and_never_queued_again_at_eos() {
     let mut h = decoder();
     let dec = instance(&h);

@@ -51,6 +51,20 @@ impl<T> DisplayDecoder<T> {
         }
     }
 
+    /// Decode pictures with reserved MPEG-2 aspect codes. This opt-in
+    /// survives a reset. See [`crate::video::Parser::allow_reserved_aspect_ratio`].
+    ///
+    /// ```
+    /// use mpeg2::video::{Parser, DisplayDecoder};
+    /// let parser = Parser::new().allow_reserved_aspect_ratio();
+    /// let decoder = DisplayDecoder::<u64>::new().allow_reserved_aspect_ratio();
+    /// ```
+    #[must_use]
+    pub fn allow_reserved_aspect_ratio(mut self) -> Self {
+        self.decoder = self.decoder.allow_reserved_aspect_ratio();
+        self
+    }
+
     /// Discard headers, references and delayed output, retaining capacity.
     /// Use this on a seek or an input discontinuity.
     pub fn reset(&mut self) {

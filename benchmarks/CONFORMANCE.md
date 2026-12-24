@@ -1,6 +1,6 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5e. Die Abnahme ist offen.**
+**Stand 24. Dezember 2026, M5f. Die Abnahme ist offen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
 (`a5c1356`) scheiterten beide [eigenen MPEG-1-Proben](../tests/pictures/mpeg1.rs)
@@ -42,15 +42,23 @@ Die [Video-Beilage zu ISO/IEC 13818-4:2004](https://standards.iso.org/ittf/Publi
 enthält unter `bitstreams/main-profile` 43 reguläre Ströme und fünf gesonderte
 Fälle unter `twilight_zone`. Die 43 regulären Archive stimmen auch mit den
 Prüfsummen im [Fluster-Verzeichnis](https://github.com/fluendo/fluster/blob/4deabd8d4c7dbce0d02c0995bda4597211c1b8aa/test_suites/mpeg2v/MPEG2_VIDEO-MAIN.json)
-überein. Beide Läufe verwendeten dieselben 48 entpackten Ströme, geprüft
-über SHA-256. Der Vergleich umfasst die Präsentationsreihenfolge und
+überein. Unter M5e verwendeten beide Referenzläufe dieselben 48 entpackten
+Ströme, geprüft über SHA-256. Für M5f haben wir die 43 regulären Ströme
+erneut mit M5e und libav verglichen. Der Vergleich umfasst die Präsentationsreihenfolge und
 alle sichtbaren Samples der drei Ebenen. Ein fehlendes Halbbild, eine
 abweichende Ausgabelänge oder übersprungene Bilder führen zum Fehler.
 
 | Eingaben | Vollständig decodiert | Ausgabebilder | Innerhalb der eigenen Grenzen gegen MSSG | Gegen libav |
 | --- | ---: | ---: | ---: | ---: |
-| Regulär | 42 von 43 | 1.472 | 42 von 42 | 38 von 41 |
-| Zusätzliche Grenzfälle | 5 von 5 | 176 | 4 von 4 | 3 von 4 |
+| M5e regulär | 42 von 43 | 1.472 | 42 von 42 | 38 von 41 |
+| M5f regulär, Wiedergabeoption | 43 von 43 | 1.475 | 43 von 43¹ | 39 von 42 |
+| M5e zusätzliche Grenzfälle | 5 von 5 | 176 | 4 von 4 | 3 von 4 |
+
+¹ Der MSSG-Vergleich für M5f stützt sich auf die vorherigen Messungen.
+Wir haben die neuen I420-Ausgaben für 42 Ströme bytegenau gegen M5e
+und für LEP 11 gegen den damaligen Wiedergabeversuch geprüft. Wir haben
+MSSG für M5f nicht erneut ausgeführt. Die Tabelle zählt Pixelvergleiche.
+Bei LEP 11 bleibt der Profilverstoß bestehen.
 
 Unter M5d ließen sich 36 reguläre Ströme mit 1.185 Bildern und zwei
 Grenzfälle mit 130 Bildern decodieren. M5e decodiert alle sechs zusätzlichen
@@ -78,14 +86,73 @@ für Einzelfehler und MAE können aus verschiedenen Bildern stammen.
 | TCELA 9 | 3 | 0,21642650 | 1 | 0,00019676 |
 | Teracom VLC4 | 255 | 0,03783275 | 1 | 0,00002411 |
 
-LEP 11 ist der einzige noch abgelehnte reguläre Fall. Er signalisiert
-einen für H.262 reservierten Seitenverhältniscode. Ob der Test eine
-fehlertolerante Auswertung erwartet, ist offen. Für die MPEG-1-Fälle
-verwendet der Parser eine eigene Tabelle. Die Prüfung für MPEG-2 bleibt
-strikt. Bei wiederholten MPEG-1-Sequenz- und Gruppenheadern vor einem
+Für die MPEG-1-Fälle verwendet der Parser eine eigene Tabelle für das
+Seitenverhältnis. Bei wiederholten MPEG-1-Sequenz- und Gruppenheadern vor einem
 P-Bild toleriert der Decoder die Fortsetzung nur mit kompatiblem,
 unbeschädigtem Anker und intakter Verbindung. Bei zufälligem Einstieg,
 Referenzverlust und `broken_link` scheitert die Prädiktion wie vorgesehen.
+
+## LEP 11 im Decodervergleich
+
+M5e (`65a0d1e`) und die Standardeinstellung von M5f verwerfen schon den
+ersten Sequenzheader. Der Strom signalisiert
+MPEG-2 MP@ML und `aspect_ratio_information = 8`.
+[H.262, Tabelle 6-3](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=54)
+reserviert 5 bis 15 und verbietet 0. Für Main Profile lässt
+[Tabelle 8-5](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=133)
+nur 1 bis 3 zu. Aus diesen Tabellen ergibt sich kein Ersatzwert für 8.
+Welches Verhalten der Testautor erwartete, bleibt offen.
+
+Alle folgenden Decoder lieferten drei Bilder mit 720 × 576 Samples in der
+Reihenfolge I, B, P. Die Fehler beziehen sich auf die sichtbaren I420-Werte
+des MSSG-Decoders mit Referenz-IDCT. Die Metadaten stammen jeweils aus der
+genannten Schnittstelle. PAR bezeichnet hier Pixelbreite geteilt durch Pixelhöhe.
+
+| Decoder oder Versuch | Seitenverhältnis | Max. Fehler | Größte MAE je Bildebene |
+| --- | --- | ---: | ---: |
+| MSSG | Rohe Ausgabe ohne PAR | 0 | 0 |
+| FFmpeg 8.0.1 | ffprobe meldet SAR und DAR als unbekannt | 2 | 0,02239583 |
+| libmpeg2 0.5.1 | mpeg2dec meldet undefinierte Pixelmaße (0 × 0) | 2 | 0,02673129 |
+| Filmcraft 0.9.0 | SequenceInfo meldet PAR 1/1, keine DAR | 1 | 0,00007716 |
+| OxideAV 0.0.15 | Der Sequenzheader behält den Code als `Reserved` | 2 | 0,00457899 |
+| mpeg2-rs, Wiedergabeoption | Rohwert 8, `pixel_aspect_ratio() == None` | 1 | 0,00008681 |
+
+Mit [`allow_reserved_aspect_ratio()`](../README.md#reserved-mpeg-2-aspect-ratios)
+akzeptiert die MPEG-2-Sequenzprüfung zusätzlich die Werte 5 bis 15.
+Eingabedatei, Pixelrekonstruktion und Profilgrenzen bleiben unverändert.
+Von 1.866.240 Samples wichen im Vergleich zu MSSG 57 um eine Stufe ab.
+Nur LEP 11 löste im regulären Satz eine Profilwarnung aus, bei allen drei
+Bildern. Die drei Bilder lagen auch gegen libav innerhalb der lokalen Grenzen.
+
+### GStreamer und eigene Kontrollfälle
+
+Bei GStreamer 1.28.2 signalisiert bereits `mpegvideoparse` die PAR 10000/9157.
+Das entspricht dem [MPEG-1-Wert für Code 8](../tests/video_syntax.rs).
+Sowohl `avdec_mpeg2video` als auch `mpeg2dec` reichen diesen Wert weiter.
+Die Pixel stimmen jeweils bytegenau mit dem direkt aufgerufenen Decoder
+überein. Mit der Wiedergabeoption lässt der Rust-Parser die PAR in den
+komprimierten Caps offen. Bei reserviertem Code setzt der Rust-Decoder
+am Rohvideoausgang 1/1, auch hinter `mpegvideoparse`. Dieser Ersatzwert
+ist eine Entscheidung für die Ausgabe und keine Angabe des Stroms.
+
+Im selbst erzeugten Kontrollstrom (`videotestsrc pattern=ball`, drei
+I420-Bilder mit 720 × 576 bei 25 Hz, `avenc_mpeg2video max-bframes=1`)
+haben wir alle 16 Seitenverhältniscodes einzeln geprüft. Für 5 bis 15
+lieferten FFmpeg, libmpeg2 über GStreamer, Filmcraft, OxideAV und der
+Rust-Versuch jeweils dieselben Pixel wie bei ihrem eigenen Lauf mit Code 1.
+Der Rust-Versuch und OxideAV lehnten 0 weiterhin ab.
+
+Ein **separater Fehler** betraf die Kombination `mpegvideoparse ! rsmpeg2videodec`.
+Bei LEP 11 bleibt ein Nullbyte hinter dem Sequenzende im letzten Puffer.
+Der [Decoderkern](../src/video/decoder.rs) lehnt den Rest ab. In M5e
+fehlte so auch bei einem eigenen Strom mit gültigem Code 2 das letzte
+B-Bild. Unser Parser trennt Füllbytes ab. Seit M5f ignoriert der
+[GStreamer-Adapter](../gstreamer/src/decoder.rs) reine Nullfüllung direkt
+hinter einem vollständigen Sequenzende. Beide Parserpfade lieferten alle
+drei Bilder bytegleich zum Rust-Kern. Die [Regressionstests](../gstreamer/tests/decoder.rs)
+prüfen 0, 1, 3 und 128 Füllbytes sowie Bildreihenfolge und Zeitstempel.
+Fremde Restdaten und ein unvollständiges Startcode-Präfix im selben
+Puffer bleiben Fehler.
 
 ## Eigene Prüfungen
 
@@ -122,6 +189,9 @@ Die externen GStreamer-Vergleiche erzeugen ihre Eingaben bei jedem Lauf neu.
 
 ```sh
 cargo test --locked --all-features --test mpml --test mpeg1
+cargo test --locked --all-features --test video --test bidirectional
+cargo test --locked -p gst-plugin-mpeg2rs --test video_parse --test decoder
+cargo test --locked -p gst-plugin-mpeg2rs --test decoder -- --ignored
 cargo test --locked --all-features --test mpeg1_reference -- --ignored
 cargo test --locked -p gst-plugin-mpeg2rs --test mpeg1
 cargo test --locked --all-features --lib video::decoder::transform -- --nocapture
@@ -178,7 +248,12 @@ gepacktes I420 schreiben. Für MSSG wurden die Ebenen Y, U und V pro Bild
 in dieser Reihenfolge zusammengefügt. Historische Programme isoliert ausführen.
 Die TSV-Ausgabe enthält pro Fall den SHA-256-Wert des Elementarstroms, Status
 und Messwerte. Fehlende Fälle, Fehler und Grenzüberschreitungen ergeben
-Exitcode 1. Die erwarteten Anzahlen ersetzen keinen Prüfsummenabgleich.
+Exitcode 1 für den Serienlauf. Das Rust-Programm verwendet die
+Wiedergabeoption und prüft das Profil getrennt. Es meldet Exitcode 2,
+wenn nur die Profil- oder Levelgrenzen verletzt sind. Der Serienlauf
+führt dann den Pixelvergleich aus und kennzeichnet den Fall bei
+erfolgreichem Vergleich als `profile`. Ein Decodier- oder Pixelfehler
+hat Vorrang. Die erwarteten Anzahlen ersetzen keinen Prüfsummenabgleich.
 Einzelne Dateien prüft das [Rust-Programm](examples/mpml.rs) auch direkt.
 
 ```sh

@@ -2,7 +2,10 @@
 use gst::{BufferFlags, ClockTime, Fraction, glib};
 use gst_base::{BaseParseFrame, BaseParseFrameFlags, prelude::*, subclass::prelude::*};
 use mpeg2::video::{AccessUnit, Color, Parser, Sequence, Step};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{
+    LazyLock, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Default)]
 struct State {
@@ -10,8 +13,16 @@ struct State {
     negotiated: Option<Sequence>,
 }
 
-#[derive(Default)]
-pub struct VideoParse(Mutex<State>);
+#[derive(Default, glib::Properties)]
+#[properties(wrapper_type = crate::VideoParse)]
+pub struct VideoParse {
+    state: Mutex<State>,
+    #[property(
+        get, set,
+        builder().mutable_ready().blurb("Keep reserved MPEG-2 aspect codes without signalling a pixel aspect ratio")
+    )]
+    allow_reserved_aspect_ratio: AtomicBool,
+}
 
 #[glib::object_subclass]
 impl ObjectSubclass for VideoParse {
@@ -20,6 +31,7 @@ impl ObjectSubclass for VideoParse {
     type ParentType = gst_base::BaseParse;
 }
 
+#[glib::derived_properties]
 impl ObjectImpl for VideoParse {}
 impl GstObjectImpl for VideoParse {}
 
@@ -59,7 +71,11 @@ impl ElementImpl for VideoParse {
 impl BaseParseImpl for VideoParse {
     fn start(&self) -> Result<(), gst::ErrorMessage> {
         self.parent_start()?;
-        *self.0.lock().unwrap() = State::default();
+        let mut state = State::default();
+        if self.allow_reserved_aspect_ratio.load(Ordering::Relaxed) {
+            state.parser = state.parser.allow_reserved_aspect_ratio();
+        }
+        *self.state.lock().unwrap() = state;
         let obj = self.obj();
         obj.set_min_frame_size(4);
         // Presentation order can differ from decoding order for B pictures.
@@ -73,7 +89,9 @@ impl BaseParseImpl for VideoParse {
             event.view(),
             gst::EventView::FlushStop(_) | gst::EventView::StreamStart(_)
         ) {
-            *self.0.lock().unwrap() = State::default();
+            let mut state = self.state.lock().unwrap();
+            state.parser.reset();
+            state.negotiated = None;
         }
         self.parent_sink_event(event)
     }
@@ -87,7 +105,7 @@ impl BaseParseImpl for VideoParse {
         let (unit, changed) = {
             let buffer = frame.buffer().ok_or(gst::FlowError::Error)?;
             let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if frame.flags().contains(BaseParseFrameFlags::NEW_FRAME) {
                 state.parser.discard_partial();
             }
@@ -106,7 +124,7 @@ impl BaseParseImpl for VideoParse {
                 return Err(gst::FlowError::NotNegotiated);
             }
             obj.set_frame_rate(rate, 0, 0);
-            self.0.lock().unwrap().negotiated = Some(sequence);
+            self.state.lock().unwrap().negotiated = Some(sequence);
         }
         if unit.picture_offset != 0 {
             // BaseParse looks strictly before the offset. Include a PES

@@ -137,6 +137,13 @@ impl IntraDecoder {
         Self::default()
     }
 
+    /// Keep reserved MPEG-2 aspect codes as unknown, as in
+    /// [`Parser::allow_reserved_aspect_ratio`]. This survives a reset.
+    #[must_use]
+    pub fn allow_reserved_aspect_ratio(self) -> Self {
+        Self(self.0.allow_reserved_aspect_ratio())
+    }
+
     /// Discards sequence state and matrices. Keeps the allocation for reuse.
     pub fn reset(&mut self) {
         self.0.reset();
@@ -209,6 +216,14 @@ impl Decoder {
     /// Creates an empty decoder. Picture storage is allocated on demand.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep reserved MPEG-2 aspect codes as unknown, as in
+    /// [`Parser::allow_reserved_aspect_ratio`]. This survives a reset.
+    #[must_use]
+    pub fn allow_reserved_aspect_ratio(mut self) -> Self {
+        self.parser = self.parser.allow_reserved_aspect_ratio();
+        self
     }
 
     /// Discards all prediction and header state, retaining buffer capacity.

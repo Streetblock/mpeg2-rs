@@ -32,6 +32,56 @@ fn plus() -> Vec<u8> {
 }
 
 #[test]
+fn reserved_aspect_codes_change_only_metadata_in_playback() {
+    let mut key = sample();
+    let mut coded = Decoder::new().allow_reserved_aspect_ratio();
+    let mut intra = IntraDecoder::new().allow_reserved_aspect_ratio();
+    let mut display = DisplayDecoder::new().allow_reserved_aspect_ratio();
+    for code in 0..=15 {
+        key[7] = code << 4 | 3;
+        coded.reset();
+        intra.reset();
+        display.reset();
+        if !(1..=4).contains(&code) {
+            assert_eq!(
+                Decoder::new().decode(&key).unwrap_err(),
+                DecodeError::InvalidPicture
+            );
+            assert_eq!(
+                IntraDecoder::new().decode(&key).unwrap_err(),
+                DecodeError::InvalidPicture
+            );
+            assert_eq!(
+                DisplayDecoder::new().push(&key, ()).unwrap_err(),
+                DecodeError::InvalidPicture
+            );
+        }
+        if code == 0 {
+            assert!(coded.decode(&key).is_err());
+            assert!(intra.decode(&key).is_err());
+            assert!(display.push(&key, 0).is_err());
+            continue;
+        }
+        for frame in [coded.decode(&key).unwrap(), intra.decode(&key).unwrap()] {
+            assert_eq!(frame.sequence.aspect_ratio_code, code);
+            assert_eq!(frame.y.data(), [129; 256]);
+            assert_eq!(frame.cb.data(), [130; 64]);
+            assert_eq!(frame.cr.data(), [125; 64]);
+        }
+        assert!(display.push(&key, 0).unwrap().is_none());
+        let check = |(tag, frame): (u8, mpeg2::video::Frame<'_>), expected| {
+            assert_eq!((tag, frame.y.data()[0]), expected);
+            assert_eq!(frame.sequence.aspect_ratio_code, code);
+            assert_eq!(frame.sequence.pixel_aspect_ratio().is_some(), code <= 4);
+        };
+        check(display.push(&plus(), 2).unwrap().unwrap(), (0, 129));
+        check(display.push(&b(BOTH), 1).unwrap().unwrap(), (1, 131));
+        check(display.drain().unwrap(), (2, 132));
+        assert!(display.drain().is_none());
+    }
+}
+
+#[test]
 fn directional_prediction_averages_before_adding_signed_residual() {
     let mut dec = Decoder::new();
     dec.decode(&sample()).unwrap();

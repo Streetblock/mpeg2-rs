@@ -137,6 +137,25 @@ extensions. Both formats require at least one slice with a valid header and payl
 inside macroblocks, including truncation mid-block, requires a decoder to
 detect. Scalable sequences are rejected.
 
+### Reserved MPEG-2 aspect ratios
+
+The parser and decoders reject reserved MPEG-2 aspect codes by default.
+For playback, enable the option on each stage that reads the headers.
+
+```rust
+use mpeg2::video::{Parser, DisplayDecoder};
+
+let parser = Parser::new().allow_reserved_aspect_ratio();
+let decoder = DisplayDecoder::<u64>::new().allow_reserved_aspect_ratio();
+```
+
+For codes 5–15 the original `Sequence::aspect_ratio_code` is preserved and
+`Sequence::pixel_aspect_ratio()` returns `None`. This setting survives
+`reset()` and is also available on `Decoder` and `IntraDecoder`. Code 0
+remains forbidden. MPEG-1 keeps its own aspect table. The standalone
+`video::sequence` function always checks for defined MPEG-2 values.
+See the [profile checks](benchmarks/CONFORMANCE.md#lep-11-im-decodervergleich).
+
 ## Decode MPEG video
 
 With `alloc`, the development version decodes non-scalable 4:2:0 video
@@ -263,6 +282,21 @@ and accepts `parsed=true`. It associates each output with the original input
 frame and presentation timestamp. It reports one frame of latency, or zero
 for low-delay and D-only sequences. EOS releases the final picture. A flush discards
 pending output. After a discontinuity supply a fresh sequence header.
+
+To play MPEG-2 with a reserved aspect code, set both properties before
+starting playback. Each defaults to `false` and can be set in NULL or READY.
+
+```sh
+gst-launch-1.0 filesrc location=recording.m2v ! \
+  rsmpeg2videoparse allow-reserved-aspect-ratio=true ! \
+  rsmpeg2videodec allow-reserved-aspect-ratio=true ! fakesink
+```
+
+The parser leaves the pixel aspect ratio out of the compressed caps when
+it is unknown. The decoder uses square pixels for raw output in that case,
+even if an upstream parser supplied a ratio from the MPEG-1 table.
+The decoder adapter also accepts zero padding immediately after a complete
+sequence end code. Other trailing data in that buffer remains an error.
 
 `rsmpeg2videodec` handles separate fields from `rsmpeg2videoparse` and
 field pairs bundled by `mpegvideoparse`. The output is one full I420

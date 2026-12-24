@@ -153,7 +153,9 @@ struct Active {
 /// assert!(matches!(parser.parse(&data, true), Step::Skip { size: 5, .. }));
 /// ```
 pub struct Parser {
-    limit: usize,
+    // MAX_PICTURE_BYTES fits in u32, leaving room for the playback flag.
+    limit: u32,
+    allow_reserved_aspect_ratio: bool,
     active: Option<Active>,
     pending: Pending,
 }
@@ -174,13 +176,32 @@ impl Parser {
     /// Up to four more bytes of lookahead identify the following start code.
     pub fn with_limit(bytes: usize) -> Self {
         Self {
-            limit: bytes.clamp(1, MAX_PICTURE_BYTES),
+            limit: bytes.clamp(1, MAX_PICTURE_BYTES) as u32,
+            allow_reserved_aspect_ratio: false,
             active: None,
             pending: Pending::default(),
         }
     }
 
-    /// Forget all headers and scan progress, retaining the configured limit.
+    /// Preserve reserved MPEG-2 aspect codes 5–15 for playback (H.262 Table 6-3).
+    ///
+    /// The original code stays in [`Sequence::aspect_ratio_code`] and
+    /// [`Sequence::pixel_aspect_ratio`] returns `None`. Code 0 is still forbidden.
+    /// MPEG-1 and the standalone [`sequence`] function are unaffected. When
+    /// decoding framed pictures, enable this on the decoder as well.
+    ///
+    /// ```
+    /// use mpeg2::video::Parser;
+    /// let mut parser = Parser::with_limit(65536).allow_reserved_aspect_ratio();
+    /// parser.reset(); // keeps the limit and playback option
+    /// ```
+    #[must_use]
+    pub fn allow_reserved_aspect_ratio(mut self) -> Self {
+        self.allow_reserved_aspect_ratio = true;
+        self
+    }
+
+    /// Forget all headers and scan progress, retaining the limit and playback option.
     pub fn reset(&mut self) {
         self.active = None;
         self.pending = Pending::default();
@@ -199,7 +220,8 @@ impl Parser {
     /// Inspect at most one unit. Every result except [`Step::NeedMore`]
     /// consumes a nonempty prefix. Empty input always returns `NeedMore`.
     pub fn parse(&mut self, data: &[u8], eof: bool) -> Step {
-        let end = data.len().min(self.limit + 4);
+        let scan_limit = self.limit as usize + 4;
+        let end = data.len().min(scan_limit);
         let at_eof = eof && end == data.len();
         let data = &data[..end];
         if self.pending.search > end {
@@ -215,7 +237,7 @@ impl Parser {
                     if skip != 0 {
                         return self.reject(skip, Reject::Unsynchronized);
                     }
-                } else if end >= self.limit + 4 {
+                } else if end >= scan_limit {
                     return self.reject(end - 3, Reject::TooLarge);
                 } else if at_eof {
                     // Report a final prefix without its code byte separately.
@@ -271,7 +293,7 @@ impl Parser {
         if ended {
             self.active = None;
         }
-        if size > self.limit {
+        if size > self.limit as usize {
             return Step::Skip {
                 size,
                 reason: Reject::TooLarge,
@@ -325,8 +347,15 @@ impl Parser {
                 // H.262 §6.1.1.6. Select syntax only at the sequence
                 // boundary. A damaged extension must never trigger fallback.
                 let mpeg1 = matches!(next, Some(0x00 | 0xb2 | 0xb8));
+                let syntax = if mpeg1 {
+                    syntax::SequenceSyntax::Mpeg1
+                } else if self.allow_reserved_aspect_ratio {
+                    syntax::SequenceSyntax::Mpeg2WithReservedAspect
+                } else {
+                    syntax::SequenceSyntax::Mpeg2
+                };
                 let (seq, constrained_parameters) =
-                    syntax::sequence_header(body, mpeg1).map_err(Reject::Header)?;
+                    syntax::sequence_header(body, syntax).map_err(Reject::Header)?;
                 p.sequence = Some(seq);
                 p.mpeg1 = mpeg1.then_some(Mpeg1 {
                     constrained_parameters,

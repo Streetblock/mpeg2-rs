@@ -15,6 +15,7 @@ import zlib
 MAX_BYTES = 128 * 1024 * 1024
 DECODER = Path(__file__).resolve().parent / "target/release/examples/mpml"
 EXPECTED = {"regular": 43, "twilight_zone": 5}
+PROFILE_ONLY = 2  # Complete decode with out-of-profile headers (examples/mpml.rs).
 
 
 def unpack(archive, target):
@@ -41,14 +42,14 @@ def check(archive, args):
                 [args.decoder, es, *params], cwd=work, capture_output=True,
                 text=True, errors="replace", timeout=90,
             )
-            if result.returncode not in (0, 1):
+            if result.returncode not in (0, 1, PROFILE_ONLY):
                 raise ValueError(f"decoder exited with {result.returncode}")
             info = " ".join((result.stdout + result.stderr).split())
             return result.returncode, info
 
-        error, info = decode()
-        if error:
-            return digest, "decode-or-header", info
+        decoded, info = decode()
+        if decoded == 1:
+            return digest, "decode", info
         if args.reference:
             command = [args.reference, es, ref]
         else:
@@ -62,9 +63,13 @@ def check(archive, args):
             timeout=90,
         )
         if result.returncode or not ref.is_file() or not ref.stat().st_size:
-            return digest, "reference", f"no usable reference (exit {result.returncode})"
-        error, info = decode(ref, "3", "0.10")
-        return digest, "comparison" if error else "ok", info
+            return digest, "reference", f"no usable reference (exit {result.returncode}) | {info}"
+        compared, info = decode(ref, "3", "0.10")
+        if compared == 1:
+            return digest, "comparison", info
+        if PROFILE_ONLY in (decoded, compared):
+            return digest, "profile", info
+        return digest, "ok", info
 
 
 def main():
