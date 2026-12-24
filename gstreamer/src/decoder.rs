@@ -1,4 +1,4 @@
-//! Packetized MPEG-2 I/P/B pictures to I420 in presentation order.
+//! Packetized MPEG-1/2 pictures to I420 in presentation order.
 use gst::{BufferFlags, FlowError, FlowSuccess, glib};
 use gst_video::{
     VideoCodecFrame, VideoCodecFrameFlags, VideoCodecState, VideoFormat, VideoFrameRef, VideoInfo,
@@ -44,9 +44,9 @@ impl ElementImpl for VideoDec {
     fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
         static METADATA: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
             gst::subclass::ElementMetadata::new(
-                "Rust MPEG-2 video decoder",
+                "Rust MPEG-1/2 video decoder",
                 "Codec/Decoder/Video",
-                "Decode MPEG-2 I-, P- and B-pictures to I420 in presentation order",
+                "Decode MPEG-1/2 video to I420 in presentation order",
                 "mpeg2-rs contributors",
             )
         });
@@ -56,11 +56,7 @@ impl ElementImpl for VideoDec {
     fn pad_templates() -> &'static [gst::PadTemplate] {
         use gst::{PadDirection::*, PadPresence::Always};
         static PADS: LazyLock<[gst::PadTemplate; 2]> = LazyLock::new(|| {
-            let sink = gst::Caps::builder("video/mpeg")
-                .field("mpegversion", 2i32)
-                .field("systemstream", false)
-                .field("parsed", true)
-                .build();
+            let sink = crate::video::template_caps().field("parsed", true).build();
             let src = gst_video::VideoCapsBuilder::new()
                 .format(VideoFormat::I420)
                 .build();
@@ -249,7 +245,7 @@ impl Session {
             Ok(None) => {
                 // A live pipeline may query latency before the first output.
                 if let Some(seq) = self.decoder.pending_sequence() {
-                    Output::set_latency(obj, seq);
+                    Output::set_latency(obj, seq, false);
                 }
                 Ok(FlowSuccess::Ok)
             }
@@ -273,14 +269,18 @@ impl Session {
                 gst::element_error!(
                     obj,
                     gst::ResourceError::NoSpaceLeft,
-                    ("Cannot allocate an MPEG-2 picture")
+                    ("Cannot allocate an MPEG video picture")
                 );
                 Err(FlowError::Error)
             }
             Err(error) => {
                 self.output.next_pts = None;
                 if error != DecodeError::MissingReference {
-                    gst::warning!(gst::CAT_RUST, obj = obj, "Dropping MPEG-2 picture: {error}");
+                    gst::warning!(
+                        gst::CAT_RUST,
+                        obj = obj,
+                        "Dropping MPEG video picture: {error}"
+                    );
                 }
                 obj.drop_frame(frame)
             }
@@ -304,9 +304,15 @@ impl Session {
                 }
             }
         }
-        // A low-delay sequence can begin without a caps change. Its first
-        // picture may have released the previous sequence's final anchor.
-        if flow.is_ok() && self.decoder.pending_sequence().is_some_and(|s| s.low_delay) {
+        // A low-delay or MPEG-1 D-only sequence can begin without a caps
+        // change. Its first picture may have released the last old anchor.
+        if flow.is_ok()
+            && (self.decoder.pending_sequence().is_some_and(|s| s.low_delay)
+                || self
+                    .decoder
+                    .pending_picture()
+                    .is_some_and(|p| p.coding_type == 4))
+        {
             self.drain(obj)
         } else {
             flow
@@ -320,13 +326,15 @@ impl Output {
         gst::ClockTime::from_nseconds(1_000_000_000 * u64::from(d) / u64::from(n))
     }
 
-    fn set_latency(obj: &crate::VideoDec, seq: Sequence) {
-        let latency = if seq.low_delay {
+    fn set_latency(obj: &crate::VideoDec, seq: Sequence, d_only: bool) {
+        let latency = if seq.low_delay || d_only {
             gst::ClockTime::ZERO
         } else {
             Self::frame_period(seq)
         };
-        obj.set_latency(latency, latency);
+        if obj.latency() != (latency, Some(latency)) {
+            obj.set_latency(latency, latency);
+        }
     }
 
     fn send(
@@ -369,14 +377,18 @@ impl Output {
     ) -> Result<(), FlowError> {
         // The coded picture determines random access even when upstream did
         // not supply DELTA_UNIT. The raw I420 output is always self-contained.
-        if picture.picture.coding_type == 1 {
+        if matches!(picture.picture.coding_type, 1 | 4) {
             frame.set_flags(VideoCodecFrameFlags::SYNC_POINT);
         } else {
             frame.unset_flags(VideoCodecFrameFlags::SYNC_POINT);
         }
         let seq = picture.sequence;
-        if self.negotiated.as_ref().is_none_or(|(old, _)| old != &seq) {
-            Self::set_latency(obj, seq);
+        let changed = self.negotiated.as_ref().is_none_or(|(old, _)| old != &seq);
+        let d_only = picture.picture.coding_type == 4;
+        if changed || d_only {
+            Self::set_latency(obj, seq, d_only);
+        }
+        if changed {
             let mut state = obj.set_interlaced_output_state(
                 VideoFormat::I420,
                 if seq.progressive_sequence {
@@ -393,8 +405,14 @@ impl Output {
             let info = VideoInfo::builder_from_info(state.info())
                 .fps(fraction(seq.frame_rate))
                 .colorimetry_if_some(color.as_ref())
-                .par_if_some(seq.pixel_aspect_ratio().map(fraction))
-                .chroma_site(gst_video::VideoChromaSite::MPEG2)
+                .par_if_some(crate::video::pixel_aspect_ratio(seq))
+                // MPEG-1 centres chroma horizontally, MPEG-2 cosites it
+                // with the left luma column (H.262 Annex D.9.4).
+                .chroma_site(if seq.profile_and_level.is_some() {
+                    gst_video::VideoChromaSite::MPEG2
+                } else {
+                    gst_video::VideoChromaSite::JPEG
+                })
                 .build()
                 .map_err(|_| FlowError::NotNegotiated)?;
             state.set_info(info.clone());

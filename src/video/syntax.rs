@@ -1,10 +1,10 @@
-//! H.262 §§6.2–6.3, header syntax and semantics. Each parser receives the
+//! H.262 §§6.2–6.3 and ISO/IEC 11172-2 §2.4.3. Each parser receives the
 //! bytes after one start code. Extension bodies include the four-bit ID.
 //! An error never partially applies an extension.
 
 use core::fmt;
 
-/// A malformed or incomplete H.262 header.
+/// A malformed or incomplete video header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     /// Input ended before the last required bit.
@@ -108,11 +108,12 @@ pub struct Sequence {
     pub width: u16,
     /// Vertical size in lines per frame, even for field pictures.
     pub height: u16,
-    /// H.262 Table 6-3 aspect ratio code.
+    /// H.262 Table 6-3 display aspect code or MPEG-1 pel aspect code.
     pub aspect_ratio_code: u8,
     /// Reduced frame rate as (numerator, denominator).
     pub frame_rate: (u32, u32),
-    /// Raw profile and level indication, absent before the sequence extension.
+    /// Raw profile and level indication. Absent for MPEG-1 or before an
+    /// MPEG-2 sequence extension has been applied.
     pub profile_and_level: Option<u8>,
     /// Chroma format code, 1 for 4:2:0, 2 for 4:2:2 or 3 for 4:4:4.
     pub chroma_format: u8,
@@ -142,7 +143,7 @@ fn ratio(mut n: u32, mut d: u32) -> Option<(u32, u32)> {
 }
 
 impl Sequence {
-    /// Pixel width divided by pixel height, using the display aperture when
+    /// MPEG-2 pixel width divided by pixel height, using the display aperture when
     /// available. This is the reciprocal of the SAR convention in H.262 §6.3.3.
     /// Returns `None` if no ratio can be derived.
     pub fn pixel_aspect_ratio(&self) -> Option<(u32, u32)> {
@@ -155,6 +156,26 @@ impl Sequence {
             _ => return None,
         };
         ratio(n * u32::from(h), d * u32::from(w))
+    }
+
+    /// Pixel width divided by pixel height for MPEG-1. Use this method when
+    /// [`AccessUnit::mpeg1`](super::AccessUnit::mpeg1) is present. The MPEG-1
+    /// code specifies the reciprocal ratio directly (ISO/IEC 11172-2
+    /// §2.4.3.2 and H.262 Annex D.9.8). Reserved codes return `None`.
+    ///
+    /// ```
+    /// use mpeg2::video::sequence;
+    /// let seq = sequence(&[1, 0, 16, 0x23, 0, 3, 0x20, 0x0c])?;
+    /// assert_eq!(seq.mpeg1_pixel_aspect_ratio(), Some((2000, 1347)));
+    /// # Ok::<(), mpeg2::video::Error>(())
+    /// ```
+    pub fn mpeg1_pixel_aspect_ratio(&self) -> Option<(u32, u32)> {
+        // Vertical sample spacing divided by horizontal spacing, in 1/10000.
+        const PEL: [u32; 15] = [
+            0, 10000, 6735, 7031, 7615, 8055, 8437, 8935, 9157, 9815, 10255, 10695, 10950, 11575,
+            12015,
+        ];
+        ratio(10000, *PEL.get(usize::from(self.aspect_ratio_code))?)
     }
 }
 
@@ -169,11 +190,16 @@ impl Sequence {
 /// # Ok::<(), mpeg2::video::Error>(())
 /// ```
 pub fn sequence(body: &[u8]) -> Result<Sequence, Error> {
+    sequence_header(body, false).map(|(seq, _)| seq)
+}
+
+pub(super) fn sequence_header(body: &[u8], mpeg1: bool) -> Result<(Sequence, bool), Error> {
     let mut b = Bits::new(body);
     let width = b.read(12)? as u16;
     let height = b.read(12)? as u16;
     let aspect_ratio_code = b.read(4)? as u8;
-    if width == 0 || height == 0 || !(1..=4).contains(&aspect_ratio_code) {
+    let max_aspect = if mpeg1 { 14 } else { 4 };
+    if width == 0 || height == 0 || !(1..=max_aspect).contains(&aspect_ratio_code) {
         return Err(Error::InvalidValue);
     }
     let frame_rate = match b.read(4)? {
@@ -188,9 +214,13 @@ pub fn sequence(body: &[u8]) -> Result<Sequence, Error> {
         _ => return Err(Error::InvalidValue),
     };
     let bit_rate_value = b.read(18)?;
+    // MPEG-2 can supply the high bits later in the sequence extension.
+    if mpeg1 && bit_rate_value == 0 {
+        return Err(Error::InvalidValue);
+    }
     b.marker()?;
     let vbv_buffer_size = b.read(10)?;
-    b.read(1)?; // constrained_parameters_flag
+    let constrained = b.flag()?;
     for _ in 0..2 {
         if b.flag()? {
             for _ in 0..64 {
@@ -200,7 +230,7 @@ pub fn sequence(body: &[u8]) -> Result<Sequence, Error> {
             }
         }
     }
-    Ok(Sequence {
+    let seq = Sequence {
         width,
         height,
         aspect_ratio_code,
@@ -213,7 +243,8 @@ pub fn sequence(body: &[u8]) -> Result<Sequence, Error> {
         low_delay: false,
         display_size: None,
         color: None,
-    })
+    };
+    Ok((seq, constrained))
 }
 
 /// Applies the sequence extension (ID 1, H.262 §§6.2.2.3, 6.3.5) once
@@ -314,13 +345,13 @@ pub fn gop(body: &[u8]) -> Result<Gop, Error> {
     })
 }
 
-/// A coded H.262 picture. The picture coding extension supplies the
-/// field layout and decoding flags.
+/// A coded picture. For MPEG-2 the picture coding extension supplies the
+/// field layout and decoding flags. MPEG-1 pictures are progressive frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Picture {
     /// Ten-bit display-order reference.
     pub temporal_reference: u16,
-    /// 1 for I, 2 for P or 3 for B.
+    /// 1 for I, 2 for P, 3 for B or 4 for MPEG-1 D.
     pub coding_type: u8,
     /// VBV delay in 90 kHz ticks, or 0xffff if unspecified.
     pub vbv_delay: u16,
@@ -352,23 +383,39 @@ pub struct Picture {
 
 /// Reads a picture header (0x00, H.262 §§6.2.3, 6.3.9).
 pub fn picture(body: &[u8]) -> Result<Picture, Error> {
+    picture_header(body, false).map(|(pic, _)| pic)
+}
+
+pub(super) fn picture_header(body: &[u8], mpeg1: bool) -> Result<(Picture, [bool; 2]), Error> {
     let mut b = Bits::new(body);
     let temporal_reference = b.read(10)? as u16;
     let coding_type = b.read(3)? as u8;
-    if !(1..=3).contains(&coding_type) {
+    if !(1..=3).contains(&coding_type) && !(mpeg1 && coding_type == 4) {
         return Err(Error::InvalidValue);
     }
     let vbv_delay = b.read(16)? as u16;
-    // Legacy motion fields precede the terminating extra_bit_picture.
-    for _ in 1..coding_type {
-        b.read(4)?;
+    // ISO/IEC 11172-2 §2.4.3.4. A single f_code covers both axes in a
+    // direction. The MPEG-2 coding extension replaces these legacy fields.
+    let mut f_code = [[15; 2]; 2];
+    let mut full_pel = [false; 2];
+    if matches!(coding_type, 2 | 3) {
+        for direction in 0..usize::from(coding_type - 1) {
+            let motion = b.read(4)? as u8;
+            if mpeg1 {
+                if motion & 7 == 0 {
+                    return Err(Error::InvalidValue);
+                }
+                full_pel[direction] = motion & 8 != 0;
+                f_code[direction] = [motion & 7; 2];
+            }
+        }
     }
     b.extra_information()?;
-    Ok(Picture {
+    let pic = Picture {
         temporal_reference,
         coding_type,
         vbv_delay,
-        f_code: [[15; 2]; 2],
+        f_code,
         intra_dc_precision: 0,
         picture_structure: 3,
         top_field_first: false,
@@ -380,7 +427,8 @@ pub fn picture(body: &[u8]) -> Result<Picture, Error> {
         repeat_first_field: false,
         chroma_420_type: true,
         progressive_frame: true,
-    })
+    };
+    Ok((pic, full_pel))
 }
 
 /// Applies a picture coding extension (ID 8, H.262 §§6.2.3.1, 6.3.10).
@@ -436,8 +484,16 @@ pub struct Slice {
 /// code's final byte separately. This covers non-scalable video and does
 /// not inspect the following macroblocks.
 pub fn slice(code: u8, body: &[u8], sequence: &Sequence) -> Result<Slice, Error> {
+    slice_header(code, body, sequence.height > 2800, false)
+}
+
+// ISO/IEC 11172-2 §2.4.3.5. No intra_slice or picture_id fields.
+pub(crate) fn mpeg1_slice(code: u8, body: &[u8]) -> Result<Slice, Error> {
+    slice_header(code, body, false, true)
+}
+
+fn slice_header(code: u8, body: &[u8], extended: bool, mpeg1: bool) -> Result<Slice, Error> {
     let mut b = Bits::new(body);
-    let extended = sequence.height > 2800;
     if !(1..=0xaf).contains(&code) || (extended && code > 128) {
         return Err(Error::InvalidValue);
     }
@@ -449,7 +505,9 @@ pub fn slice(code: u8, body: &[u8], sequence: &Sequence) -> Result<Slice, Error>
     }
     let mut intra_slice = false;
     let mut picture_id = None;
-    if b.flag()? {
+    if mpeg1 {
+        b.extra_information()?;
+    } else if b.flag()? {
         intra_slice = b.flag()?;
         let enabled = b.flag()?;
         let id = b.read(6)? as u8;

@@ -1,13 +1,40 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, Decoder aus M5d (`a5c1356`). Die Abnahme ist offen.**
+**Stand 24. Dezember 2026, M5e. Die Abnahme ist offen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
-fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Zwei selbst erzeugte
-MPEG-1-Ströme belegen eine Lücke. Unser Parser lehnt sowohl einen
-„constrained parameters“-Strom mit I/P/B-Bildern als auch eine reine
-D-Bild-Folge bereits am ersten Bild ab. OxideAV 0.0.15 und der
-MSSG-Referenzdecoder liefern alle vier bzw. zwei Bilder mit den erwarteten
-Y-, Cb- und Cr-Werten. D-Bilder gehören ausschließlich zum MPEG-1-Pfad.
+fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
+(`a5c1356`) scheiterten beide [eigenen MPEG-1-Proben](../tests/pictures/mpeg1.rs)
+am ersten Bild. M5e liefert alle vier I/P/B- und zwei D-Bilder mit den
+erwarteten Y-, Cb- und Cr-Werten in Präsentationsreihenfolge. OxideAV
+0.0.15 bestätigt die Sollwerte separat. Die D-Bilder nutzen MPEG-1-Syntax.
+
+## Prüfmaterial und Lizenzen
+
+Für Tests im Repository und in CI verwenden wir selbst geschriebene
+Vektoren und zur Laufzeit erzeugte Bilder. Die [lokalen Referenztests](../tests/mpeg1_reference.rs)
+nutzen [GStreamers Testbildgenerator](https://gstreamer.freedesktop.org/documentation/videotestsrc/index.html).
+ISO-Dateien, der externe Verifier und decodierte Bilddaten bleiben
+außerhalb des Repositories und der CI. Es gibt keinen automatischen Download.
+Die Lizenz des Rust-Codes erstreckt sich nicht auf fremdes Filmmaterial.
+
+Ein separater lokaler Versuch verwendete vier Sekunden aus der reinen
+Videospur von *Big Buck Bunny*. © 2008 Blender Foundation /
+[www.bigbuckbunny.org](https://peach.blender.org/about/),
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+Quelle war der [DASH-IF-Beispielstream](https://dashif.org/dash.js/) mit
+`bbb_30fps_640x360_1000k`, Initialisierung und Segment 15. Wir haben die
+120 Bilder ohne Ton mit 30 Bildern/s neu codiert. Der MPEG-1-Lauf
+verwendete außerdem eine Skalierung. Verglichen wurde die Rust-Ausgabe
+mit libav auf demselben neu codierten Strom.
+
+| Format | Encoder | Auflösung | I/P/B | Max. Fehler | Größte MAE je Bildebene |
+| --- | --- | --- | --- | ---: | ---: |
+| MPEG-1 | mpeg2enc | 320 × 180 | 8/33/79 | 2 | 0,02713542 |
+| MPEG-2 | avenc_mpeg2video | 640 × 360 | 9/32/79 | 3 | 0,03049913 |
+
+Dieser Filmtest deckt Bewegung und Texturen ab. Für gezielte Syntaxfälle
+wie D-Bilder, fehlerhafte Marker oder grenzwertige Bewegungsvektoren
+brauchen wir die eigenen [Rekonstruktionstests](../tests/mpeg1.rs).
 
 ## Vergleich der Referenzausgaben
 
@@ -22,8 +49,16 @@ abweichende Ausgabelänge oder übersprungene Bilder führen zum Fehler.
 
 | Eingaben | Vollständig decodiert | Ausgabebilder | Innerhalb der eigenen Grenzen gegen MSSG | Gegen libav |
 | --- | ---: | ---: | ---: | ---: |
-| Regulär | 36 von 43 | 1.185 | 36 von 36 | 33 von 36 |
-| Zusätzliche Grenzfälle | 2 von 5 | 130 | 2 von 2 | 2 von 2 |
+| Regulär | 42 von 43 | 1.472 | 42 von 42 | 38 von 41 |
+| Zusätzliche Grenzfälle | 5 von 5 | 176 | 4 von 4 | 3 von 4 |
+
+Unter M5d ließen sich 36 reguläre Ströme mit 1.185 Bildern und zwei
+Grenzfälle mit 130 Bildern decodieren. M5e decodiert alle sechs zusätzlichen
+regulären MPEG-1-Ströme. Für die reinen D-Bilder von TCELA 18 lieferte
+libav keine brauchbare Ausgabe. Der fünfte Grenzfall ergab ein Bild,
+signalisiert aber keine eingeschränkten Parameter. Der Prüfer meldete
+dies separat und führte für diesen Fall keinen Pixelvergleich aus. Bei
+TCELA 11v2 überschritt der libav-Vergleich die lokalen Grenzen.
 
 Die lokalen Vergleichsgrenzen sind ein maximaler absoluter Fehler von
 3 Stufen und eine mittlere absolute Abweichung (MAE) von höchstens 0,10
@@ -31,10 +66,10 @@ je Ebene **jedes** Bildes. Sie dienen der Fehlersuche. Maßgeblich für die
 Abnahme bleiben die jeweils anwendbaren Verfahren und Grenzen der Norm.
 Der MSSG-Decoder lief mit Referenz-IDCT und Vollbildausgabe (`-r -f`).
 Sein größter Abstand zu Rust betrug eine Stufe, die größte MAE im regulären
-Satz 0,00020292. Die zusätzliche Option `-c5` lieferte keinen Prüfbericht.
+Satz 0,00173950. Die zusätzliche Option `-c5` lieferte keinen Prüfbericht.
 
 Drei reguläre Fälle überschreiten nur beim Vergleich mit
-GStreamer 1.28.2 und `avdec_mpeg2video` die lokalen Grenzen. Die Maxima
+GStreamer 1.28.2 und `avdec_mpegvideo` die lokalen Grenzen. Die Maxima
 für Einzelfehler und MAE können aus verschiedenen Bildern stammen.
 
 | Fall | Max. Fehler gegen libav | Max. MAE gegen libav | Max. Fehler gegen MSSG | Max. MAE gegen MSSG |
@@ -43,16 +78,23 @@ für Einzelfehler und MAE können aus verschiedenen Bildern stammen.
 | TCELA 9 | 3 | 0,21642650 | 1 | 0,00019676 |
 | Teracom VLC4 | 255 | 0,03783275 | 1 | 0,00002411 |
 
-Die zehn Ablehnungen erfolgten vor dem ersten Bild. GStreamers
-`mpegvideoparse` erkennt sechs reguläre Fälle (CompCore, beide MEI-16,
-TCELA 16, 18 und 19) und drei zusätzliche als MPEG-1. Die Zuordnung allein
-sagt nichts darüber aus, ob jeder Strom die erforderlichen MPEG-1-Grenzen
-einhält. Beim siebten regulären Fall LEP 11 signalisiert der Sequenzheader
-einen für H.262 reservierten Seitenverhältniscode. Vor einer Änderung der
-Parserregeln ist das vorgesehene Verhalten für diesen Fall zu klären.
+LEP 11 ist der einzige noch abgelehnte reguläre Fall. Er signalisiert
+einen für H.262 reservierten Seitenverhältniscode. Ob der Test eine
+fehlertolerante Auswertung erwartet, ist offen. Für die MPEG-1-Fälle
+verwendet der Parser eine eigene Tabelle. Die Prüfung für MPEG-2 bleibt
+strikt. Bei wiederholten MPEG-1-Sequenz- und Gruppenheadern vor einem
+P-Bild toleriert der Decoder die Fortsetzung nur mit kompatiblem,
+unbeschädigtem Anker und intakter Verbindung. Bei zufälligem Einstieg,
+Referenzverlust und `broken_link` scheitert die Prädiktion wie vorgesehen.
 
 ## Eigene Prüfungen
 
+- Bei zwei neu erzeugten MPEG-1-Strömen stimmen 120 Bildeinheiten
+  bytegenau mit `mpegvideoparse` überein. Gegenüber libav lag die größte
+  Abweichung bei zwei Stufen und die größte Ebenen-MAE bei 0,059783.
+  Der [TS-Vergleich](../gstreamer/tests/reference.rs) prüft 50 weitere
+  Bilder samt Präsentationszeitstempeln. Die [Plugin-Tests](../gstreamer/tests/mpeg1.rs)
+  prüfen zusätzlich D-Bilder, Formatwechsel, Latenz und Chromaposition.
 - [45 Kombinationen](../tests/mpml.rs) aus drei Profil-/Levelangaben,
   fünf Bildraten und Vollbildern bzw. beiden Halbbildreihenfolgen ergeben
   200 codierte Einheiten und 120 Ausgabebilder. Die Tests prüfen unter
@@ -76,19 +118,52 @@ Parserregeln ist das vorgesehene Verhalten für diesen Fall zu klären.
 ## Lokal wiederholen
 
 Vom Projektstamm aus lassen sich die eigenen Fälle ohne ISO-Material prüfen.
-Der letzte Befehl meldet die beiden bekannten MPEG-1-Fehler mit Exitcode 1.
+Die externen GStreamer-Vergleiche erzeugen ihre Eingaben bei jedem Lauf neu.
 
 ```sh
-cargo test --locked --all-features --test mpml
+cargo test --locked --all-features --test mpml --test mpeg1
+cargo test --locked --all-features --test mpeg1_reference -- --ignored
+cargo test --locked -p gst-plugin-mpeg2rs --test mpeg1
 cargo test --locked --all-features --lib video::decoder::transform -- --nocapture
 cargo test --locked --release --manifest-path benchmarks/Cargo.toml --example mpml
 cargo run --locked --release --manifest-path benchmarks/Cargo.toml --example mpeg1_conformance
 ```
 
+### Optionaler lokaler Filmtest
+
+`CLIP` bezeichnet einen bereits lokal vorhandenen, zur Verarbeitung
+freigegebenen MP4-Videoausschnitt mit einer einzelnen H.264-Videospur,
+640 × 360 und 30 Bildern/s. Die Ergebnisse bleiben im temporären Verzeichnis.
+Die folgenden Befehle verwenden GStreamer 1.28.2 und Bash.
+
+```sh
+set -e
+cargo build --manifest-path benchmarks/Cargo.toml --release --locked --example mpml
+work=$(mktemp -d)
+gst-launch-1.0 -q filesrc location="$CLIP" ! qtdemux ! h264parse ! avdec_h264 max-threads=1 ! \
+  videoconvert ! video/x-raw,format=I420 ! filesink location="$work/raw.i420"
+compare_video_clip() {
+  local output=$1
+  shift
+  gst-launch-1.0 -q filesrc location="$work/raw.i420" ! \
+    rawvideoparse format=i420 width=640 height=360 framerate=30/1 ! \
+    "$@" ! filesink location="$output"
+  gst-launch-1.0 -q filesrc location="$output" ! mpegvideoparse ! avdec_mpegvideo max-threads=1 ! \
+    video/x-raw,format=I420 ! filesink location="$work/ref.i420"
+  benchmarks/target/release/examples/mpml "$output" "$work/ref.i420" 3 0.10
+}
+compare_video_clip "$work/test.m1v" videoscale add-borders=false ! \
+  video/x-raw,width=320,height=180,pixel-aspect-ratio=1/1 ! mpeg2enc format=0 aspect=1 \
+  bitrate=1050 b-per-refframe=2 interlace-mode=0 min-gop-size=15 max-gop-size=15 sequence-header-every-gop=true
+compare_video_clip "$work/test.m2v" avenc_mpeg2video bitrate=2500000 maxrate=5000000 bufsize=1835008 max-bframes=2 gop-size=15
+```
+
+### Separater lokaler ISO-Vergleich
+
 Der [Serienlauf](mpml.py) verwendet ausschließlich bereits lokal vorliegende
 Dateien. Testmaterial und externe Referenzprogramme gehören außerhalb des
 Repos. Vor der Nutzung die jeweiligen Lizenzbedingungen prüfen. Für den
-libav-Lauf werden Python 3, GStreamer, `mpegvideoparse` und `avdec_mpeg2video`
+libav-Lauf werden Python 3, GStreamer, `mpegvideoparse` und `avdec_mpegvideo`
 benötigt. `MAIN_PROFILE` zeigt auf das lokale Verzeichnis mit den Archiven.
 
 ```sh

@@ -14,7 +14,7 @@ struct Stats {
     coded: usize,
     fields: usize,
     frames: usize,
-    kinds: [usize; 3],
+    kinds: [usize; 4],
     padding: usize,
     headers: usize,
     worst_peak: [u8; 3],
@@ -30,7 +30,7 @@ struct Reference<R> {
 
 impl<R: Read> Reference<R> {
     fn compare(&mut self, frame: Frame<'_>, stats: &mut Stats) -> Result<(), String> {
-        let mut line = [0u8; 720];
+        let mut line = [0u8; 768];
         for (i, plane) in [frame.y, frame.cb, frame.cr].into_iter().enumerate() {
             let name = ["Y", "Cb", "Cr"][i];
             let mut peak = 0u8;
@@ -92,8 +92,8 @@ fn run<R: Read>(
                 r.compare(frame, stats)?;
             }
             match frame.picture.coding_type {
-                kind @ 1..=3 => stats.kinds[usize::from(kind - 1)] += 1,
-                kind => return Err(format!("unexpected MPEG-2 picture type {kind}")),
+                kind @ 1..=4 => stats.kinds[usize::from(kind - 1)] += 1,
+                kind => return Err(format!("unexpected picture type {kind}")),
             }
             stats.frames += 1;
             Ok(())
@@ -118,7 +118,12 @@ fn run<R: Read>(
         if unit.gop.is_some() {
             group += 1;
         }
-        if let Err(why) = headers::check(unit.sequence, unit.picture, coded) {
+        let bounds = if let Some(legacy) = unit.mpeg1 {
+            headers::mpeg1(unit.sequence, unit.picture, legacy)
+        } else {
+            headers::check(unit.sequence, unit.picture, coded)
+        };
+        if let Err(why) = bounds {
             if stats.headers == 0 {
                 eprintln!("first header outside selected bounds at byte {offset}: {why}");
             }
@@ -200,7 +205,7 @@ fn execute() -> Result<(), String> {
     let compared = reference.is_some();
     let result = run(&data, reference, &mut stats);
     println!(
-        "coded={} fields={} frames={} ipb={:?} padding={} header_warnings={}",
+        "coded={} fields={} frames={} ipbd={:?} padding={} header_warnings={}",
         stats.coded, stats.fields, stats.frames, stats.kinds, stats.padding, stats.headers
     );
     if compared {

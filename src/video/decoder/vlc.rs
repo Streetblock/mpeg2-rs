@@ -35,7 +35,14 @@ fn address_code(bits: &mut Bits<'_>) -> Result<u32, DecodeError> {
 }
 
 // An escape contributes 33 and must be followed by another address code.
-pub(super) fn address(bits: &mut Bits<'_>) -> Result<usize, DecodeError> {
+pub(super) fn address<const MPEG1: bool>(bits: &mut Bits<'_>) -> Result<usize, DecodeError> {
+    // MPEG-1 stuffing can repeat before the increment and its escapes.
+    // It never contributes to the address (H.262 Annex D.9.2).
+    if MPEG1 {
+        while bits.remaining() >= 11 && bits.peek(11)? == 15 {
+            bits.skip(11)?;
+        }
+    }
     let mut extra = 0usize;
     loop {
         let inc = address_code(bits)?;
@@ -97,6 +104,10 @@ pub(super) fn modes(bits: &mut Bits<'_>, coding_type: u8) -> Result<Modes, Decod
             2 => (6, QUANT | BACKWARD | PATTERN),
             1 => (6, QUANT | INTRA),
             _ if bits.remaining() < 6 => return Err(DecodeError::Truncated),
+            _ => return Err(DecodeError::InvalidVlc),
+        },
+        4 => match bits.peek(1)? {
+            1 => (1, INTRA),
             _ => return Err(DecodeError::InvalidVlc),
         },
         _ => return Err(DecodeError::InvalidPicture),
@@ -230,13 +241,15 @@ pub(super) fn motion_vector(
 
 // §7.2.2.2. A non-intra block cannot start with EOB. Instead the prefix
 // 1 carries a sign bit for (run 0, level ±1). Other codes use Table B.14.
-pub(super) fn first_coefficient(bits: &mut Bits<'_>) -> Result<(usize, i32), DecodeError> {
+pub(super) fn first_coefficient<const MPEG1: bool>(
+    bits: &mut Bits<'_>,
+) -> Result<(usize, i32), DecodeError> {
     let prefix = bits.peek(2)?;
     if prefix >= 0b10 {
         bits.skip(2)?;
         return Ok((0, if prefix == 0b10 { 1 } else { -1 }));
     }
-    ac(bits, false)?.ok_or(DecodeError::InvalidVlc)
+    ac::<MPEG1>(bits, false)?.ok_or(DecodeError::InvalidVlc)
 }
 
 // Tables B.12 and B.13. After the short codes, the size is determined
@@ -375,7 +388,7 @@ fn long_code(word: u32, alternate: bool, remaining: usize) -> Result<Entry, Deco
 // H.262 §7.2.2. Return the number of preceding zeros and the signed
 // coefficient, or None for end of block. The caller checks the scan index.
 #[inline]
-pub(super) fn ac(
+pub(super) fn ac<const MPEG1: bool>(
     bits: &mut Bits<'_>,
     alternate: bool,
 ) -> Result<Option<(usize, i32)>, DecodeError> {
@@ -393,9 +406,24 @@ pub(super) fn ac(
         if run == 0 {
             return Ok(None);
         }
-        // Table B.16. An escape uses a signed 12-bit two's complement
-        // value and no separate sign bit. Two values are unavailable.
         let run = bits.read(6)? as usize;
+        if MPEG1 {
+            // ISO/IEC 11172-2 Table B.5, H.262 D.9.3. The sentinels
+            // extend the signed byte to +128..255 or -255..-128.
+            let level = match bits.read(8)? as i8 {
+                0 => match bits.read(8)? {
+                    n @ 128..=255 => n as i32,
+                    _ => return Err(DecodeError::InvalidVlc),
+                },
+                -128 => match bits.read(8)? {
+                    n @ 1..=128 => n as i32 - 256,
+                    _ => return Err(DecodeError::InvalidVlc),
+                },
+                n => i32::from(n),
+            };
+            return Ok(Some((run, level)));
+        }
+        // H.262 Table B.16 uses a signed 12-bit two's complement value.
         let level = ((bits.read(12)? as i32) << 20) >> 20;
         if matches!(level, 0 | -2048) {
             return Err(DecodeError::InvalidVlc);
@@ -449,14 +477,57 @@ mod tests {
         let mut increment = 1;
         for (len, high, low) in codes {
             for word in (low..=high).rev() {
-                assert_eq!(exact(word, len, address), Ok(increment));
+                assert_eq!(exact(word, len, address::<false>), Ok(increment));
                 increment += 1;
             }
         }
         assert_eq!(increment, 34);
-        assert_eq!(exact((8 << 12) | (8 << 1) | 1, 23, address), Ok(67));
-        assert_eq!(exact(8, 11, address), Err(Truncated));
-        assert_eq!(exact(15, 11, address), Err(InvalidVlc)); // MPEG-1 stuffing
+        assert_eq!(
+            exact((8 << 12) | (8 << 1) | 1, 23, address::<false>),
+            Ok(67)
+        );
+        assert_eq!(exact(8, 11, address::<false>), Err(Truncated));
+        assert_eq!(exact(15, 11, address::<false>), Err(InvalidVlc)); // MPEG-1 stuffing
+    }
+
+    #[test]
+    fn mpeg1_stuffing_and_escape_levels() {
+        assert_eq!(
+            exact((15 << 12) | (15 << 1) | 1, 23, address::<true>),
+            Ok(1)
+        );
+        assert_eq!(
+            exact((15 << 12) | (8 << 1) | 1, 23, address::<true>),
+            Ok(34)
+        );
+        assert_eq!(exact(15, 11, address::<true>), Err(Truncated));
+        let short = (1 << 14) | (63 << 8);
+        for (byte, level) in [(1, 1), (127, 127), (129, -127), (255, -1)] {
+            assert_eq!(
+                exact(short | byte, 20, first_coefficient::<true>),
+                Ok((63, level))
+            );
+        }
+        for (word, level) in [(128, 128), (255, 255), (0x8001, -255), (0x8080, -128)] {
+            assert_eq!(
+                exact((short << 8) | word, 28, first_coefficient::<true>),
+                Ok((63, level))
+            );
+        }
+        for sentinel in [0, 128] {
+            assert_eq!(
+                exact(short | sentinel, 20, first_coefficient::<true>),
+                Err(Truncated)
+            );
+        }
+        for word in [0, 127, 0x8000, 0x8081] {
+            assert_eq!(
+                exact((short << 8) | word, 28, first_coefficient::<true>),
+                Err(InvalidVlc)
+            );
+        }
+        assert!(exact(1, 1, |b| modes(b, 4)).unwrap().intra);
+        assert_eq!(exact(0, 1, |b| modes(b, 4)), Err(InvalidVlc));
     }
 
     #[test]
@@ -481,7 +552,7 @@ mod tests {
         assert_eq!(exact(0, 2, |b| modes(b, 1)), Err(InvalidVlc));
         assert_eq!(exact(0, 6, |b| modes(b, 2)), Err(InvalidVlc));
         assert_eq!(
-            exact(1, 1, |b| modes(b, 4)),
+            exact(1, 1, |b| modes(b, 5)),
             Err(DecodeError::InvalidPicture)
         );
     }
@@ -622,13 +693,19 @@ mod tests {
 
     #[test]
     fn first_inter_coefficient_cannot_be_eob() {
-        assert_eq!(exact(0b10, 2, first_coefficient), Ok((0, 1)));
-        assert_eq!(exact(0b11, 2, first_coefficient), Ok((0, -1)));
-        assert_eq!(exact(0b0111, 4, first_coefficient), Ok((1, -1)));
-        assert_eq!(exact(1, 1, first_coefficient), Err(Truncated));
+        assert_eq!(exact(0b10, 2, first_coefficient::<false>), Ok((0, 1)));
+        assert_eq!(exact(0b11, 2, first_coefficient::<false>), Ok((0, -1)));
+        assert_eq!(exact(0b0111, 4, first_coefficient::<false>), Ok((1, -1)));
+        assert_eq!(exact(1, 1, first_coefficient::<false>), Err(Truncated));
         let escape = (1 << 18) | (63 << 12);
-        assert_eq!(exact(escape | 17, 24, first_coefficient), Ok((63, 17)));
-        assert_eq!(exact(escape, 24, first_coefficient), Err(InvalidVlc));
+        assert_eq!(
+            exact(escape | 17, 24, first_coefficient::<false>),
+            Ok((63, 17))
+        );
+        assert_eq!(
+            exact(escape, 24, first_coefficient::<false>),
+            Err(InvalidVlc)
+        );
     }
 
     #[test]
@@ -692,7 +769,7 @@ mod tests {
             (false, 20, 16, 6, 3),
             (true, 27, 16, 31, 1),
         ] {
-            let parse = |b: &mut Bits<'_>| ac(b, alt);
+            let parse = |b: &mut Bits<'_>| ac::<false>(b, alt);
             assert_eq!(exact(code << 1, len + 1, parse), Ok(Some((run, level))));
             assert_eq!(
                 exact((code << 1) | 1, len + 1, parse),
@@ -702,16 +779,16 @@ mod tests {
                 assert_eq!(exact(code >> (len - n), n, parse), Err(Truncated));
             }
         }
-        assert_eq!(exact(2, 2, |b| ac(b, false)), Ok(None));
-        assert_eq!(exact(6, 4, |b| ac(b, true)), Ok(None));
-        assert_eq!(exact(16, 12, |b| ac(b, true)), Err(InvalidVlc));
-        assert_eq!(exact(0, 17, |b| ac(b, false)), Err(InvalidVlc));
+        assert_eq!(exact(2, 2, |b| ac::<false>(b, false)), Ok(None));
+        assert_eq!(exact(6, 4, |b| ac::<false>(b, true)), Ok(None));
+        assert_eq!(exact(16, 12, |b| ac::<false>(b, true)), Err(InvalidVlc));
+        assert_eq!(exact(0, 17, |b| ac::<false>(b, false)), Err(InvalidVlc));
     }
 
     #[test]
     fn escape_signed_levels_and_unavailable_values() {
         for alternate in [false, true] {
-            let parse = |b: &mut Bits<'_>| ac(b, alternate);
+            let parse = |b: &mut Bits<'_>| ac::<false>(b, alternate);
             let escape = (1 << 18) | (37 << 12);
             for level in [-2047, -1, 1, 2047] {
                 let word = escape | (level as u32 & 0xfff);

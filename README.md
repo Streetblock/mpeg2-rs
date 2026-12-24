@@ -1,9 +1,9 @@
 # mpeg2-rs
 
-`mpeg2` is a `no_std` Rust library for MPEG-2 transport streams and video. Read a
+`mpeg2` is a `no_std` Rust library for MPEG-2 transport streams and MPEG-1/2 video. Read a
 single frame with `Packet` or recover packet boundaries in a byte stream
 with `Synchronizer`. Enable `alloc` to select a program and extract its
-elementary streams with `Demuxer`, or to decode I-, P- and B-pictures with
+elementary streams with `Demuxer`, or to decode I/P/B and MPEG-1 D pictures with
 `video::DisplayDecoder`. Framing an elementary video stream with
 `video::Parser` requires no features. The workspace also provides a
 [GStreamer plugin](#gstreamer-plugin). This project is independent of the MPEG group.
@@ -110,14 +110,18 @@ For a single known PES PID, `ts::pes::PesAssembler` needs no heap. It buffers
 at most 264 header bytes. A caller using it directly handles continuity,
 scrambling and extraction of the TS payload.
 
-## Parse MPEG-2 video
+## Parse MPEG-1 and MPEG-2 video
 
-The [video parser](src/video.rs) accepts non-scalable MPEG-2 video with
-in-band sequence headers. It reads sequence, group, picture and slice
+The [video parser](src/video.rs) selects MPEG-1 or non-scalable MPEG-2
+syntax at each in-band sequence header. It reads sequence, group, picture and slice
 headers and the sequence, display and picture coding extensions defined in
 [H.262, sections 6.2 and 6.3](https://www.itu.int/rec/T-REC-H.262/en).
-It keeps user data and unknown extensions in the original byte stream.
-The [header functions](src/video/syntax.rs) also work independently.
+It retains user data and unknown MPEG-2 extensions in the byte stream.
+The standalone [header functions](src/video/syntax.rs) use H.262 syntax.
+On a complete access unit, `unit.mpeg1` carries the MPEG-1 constrained
+parameters flag and both full-pel motion flags. For MPEG-1 use
+`unit.sequence.mpeg1_pixel_aspect_ratio()`. The new `mpeg1` field affects
+callers constructing `AccessUnit` literals or matching every field.
 
 The caller owns the input. After `Step::NeedMore`, append more data to the
 unconsumed prefix. After `Step::Skip` or `Step::Picture`, consume exactly the
@@ -128,23 +132,26 @@ picture plus four bytes of lookahead. Use `Parser::with_limit` to lower it.
 
 One picture can span PES boundaries, and a single PES can carry several
 pictures. Each output includes any leading sequence and group headers. A
-field picture occupies one output. Framing requires the mandatory extensions
-and at least one slice with a valid header and payload bits. Corruption
+field picture occupies one output. MPEG-2 requires the sequence and picture coding
+extensions. Both formats require at least one slice with a valid header and payload bits. Corruption
 inside macroblocks, including truncation mid-block, requires a decoder to
 detect. Scalable sequences are rejected.
 
-## Decode I-, P- and B-pictures
+## Decode MPEG video
 
 With `alloc`, the development version decodes non-scalable 4:2:0 video
-with even dimensions up to 720 × 576. It handles frame and field pictures,
+with even dimensions up to 720 × 576 for MPEG-2 and 768 × 576 for MPEG-1.
+The MPEG-2 path handles frame and field pictures,
 frame and field DCT, 16×8 and dual-prime prediction, bidirectional motion
 compensation, half-sample interpolation and skipped macroblocks.
+The MPEG-1 path also supports full-pel motion, slices spanning multiple
+rows, MPEG-1 quantisation and escapes, and DC-only D-picture sequences.
 
 | API | Output | Reusable picture buffers |
 | --- | --- | --- |
 | [`video::DisplayDecoder<T>`](src/video/decoder/display.rs) | Display order, with the caller's tag | Up to three |
 | [`video::Decoder`](src/video/decoder.rs) | Complete frames in coded order | Up to three |
-| `video::IntraDecoder` | I-frames and I/I pairs | One |
+| `video::IntraDecoder` | I-frames, I/I pairs and MPEG-1 D pictures | One |
 
 Start with a sequence header and an independent picture. Supply one coded
 picture at a time, including its leading headers. The decoders also accept
@@ -188,18 +195,22 @@ fn play<'a>(
 `DisplayDecoder` delays one reference picture until the next I- or
 P-picture arrives. B-pictures are ready immediately. Call `drain()` at EOF
 even if the stream contains a sequence end code. A second drain returns
-`None`. Low-delay sequences output immediately. When switching to low delay,
-drain any new low-delay picture reported by `pending_sequence()` after the
-previous sequence's last output.
+`None`. Low-delay sequences and MPEG-1 D pictures output immediately.
+At a switch, the previous sequence's last picture may come out first.
+Drain the new pending picture if `pending_sequence()` signals low delay
+or `pending_picture()` reports type 4.
 
 Two I/P buffers alternate. B-pictures use a third buffer on demand and
 never overwrite references. Each buffer holds at most 622,080 sample
-bytes. Each plane has its own stride and visible dimensions. Use `rows()`
+bytes for MPEG-2 or 663,552 for MPEG-1. Each plane has its own stride and visible dimensions. Use `rows()`
 for visible rows and `data()` for macroblock-padded storage.
 
 After a seek or input change, call `reset()` and resume with a sequence
 header. A broken link, a closed group or a missing earlier reference
-prevents prediction from the previous group. Leading B-pictures using
+prevents B-picture prediction from the previous group. For continuous
+MPEG-1 playback the decoder tolerates repeated sequence and group headers
+before a P-picture if the previous anchor still matches and the link is
+intact. Such a picture is not a seek point. Leading B-pictures using
 only backward prediction or intra coding can still decode. If a necessary
 reference is missing, `DecodeError::MissingReference` lets the caller skip
 the affected picture. Add arms for `MissingReference` and `NeedSecondField`
@@ -214,7 +225,7 @@ for both P- and B-pictures.
 The separate `gst-plugin-mpeg2rs` package builds the `mpeg2rs` plugin. Its
 `rsmpeg2tsdemux` element uses the Rust synchronizer and demuxer.
 `rsmpeg2videoparse` uses the Rust video parser and `rsmpeg2videodec`
-outputs I-, P- and B-pictures in display order. All three elements have rank
+outputs MPEG-1/2 pictures in display order. All three elements have rank
 NONE, so applications can select them explicitly without changing playback in
 other pipelines. The default workspace member is the standalone library.
 
@@ -250,7 +261,7 @@ gst-launch-1.0 -q videotestsrc num-buffers=50 pattern=ball motion=sweep ! \
 The decoder uses [GstVideoDecoder](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
 and accepts `parsed=true`. It associates each output with the original input
 frame and presentation timestamp. It reports one frame of latency, or zero
-for low-delay sequences. EOS releases the final picture. A flush discards
+for low-delay and D-only sequences. EOS releases the final picture. A flush discards
 pending output. After a discontinuity supply a fresh sequence header.
 
 `rsmpeg2videodec` handles separate fields from `rsmpeg2videoparse` and
@@ -261,8 +272,9 @@ performed. When using another decoder, check whether it expects fields
 to be bundled and how it treats their timestamps.
 
 The parser uses [GstBaseParse](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
-for buffering and draining. It outputs `video/mpeg, mpegversion=2,
-systemstream=false, parsed=true` with one coded picture per buffer.
+for buffering and draining. It outputs `video/mpeg` with `mpegversion=1`
+or `mpegversion=2`, `systemstream=false` and `parsed=true`. Each buffer holds
+one coded picture.
 It updates caps on sequence changes, including dimensions, frame rate,
 pixel aspect ratio, interlace mode and recognised profile, level and
 colour information. Picture flags and duration distinguish fields and
@@ -322,12 +334,12 @@ comparison separately.
 ```sh
 cargo test --locked
 cargo test --locked --all-features
-MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra --test prediction --test bidirectional --test interlaced
-cargo test --locked --features alloc --test gstreamer --test prediction_reference --test interlaced_reference -- --ignored
+MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra --test prediction --test bidirectional --test interlaced --test mpeg1
+cargo test --locked --features alloc --test gstreamer --test prediction_reference --test interlaced_reference --test mpeg1_reference -- --ignored
 ```
 
 The last command requires `gst-launch-1.0`, `videotestsrc`, `interlace`, `mpeg2enc`,
-`mpegvideoparse`, `mpegtsmux`, `tsdemux` and the GStreamer libav plugin.
+`mpegvideoparse`, `multifilesink`, `mpegtsmux`, `tsdemux` and the GStreamer libav plugin.
 It compares elementary video bytes and PTS with GStreamer's demuxer and
 checks every visible Y, Cb and Cr plane against libav on generated I/P and
 I/P/B sequences, including random access to open and closed groups.
@@ -408,10 +420,9 @@ demuxer for GStreamer. It covers MPEG-2 video parsing, decoding and encoding
 The library currently extracts a selected program's PES payloads. Some
 section-based stream types are passed through as raw TS payloads. Scrambled
 payloads are reported and discarded. The Rust video parser frames coded
-pictures. The Rust decoder reconstructs progressive and interlaced I/P/B
-video. The [Main Profile @ Main Level checks](benchmarks/CONFORMANCE.md)
-found a missing requirement. The decoder cannot yet handle the required
-MPEG-1 constrained streams or D-picture-only streams.
+pictures. The decoder reconstructs progressive and interlaced MPEG-2
+video, MPEG-1 I/P/B pictures and D-only streams. The
+[Main Profile @ Main Level checks](benchmarks/CONFORMANCE.md) remain open.
 The [internal bit writer](src/video/encoder.rs) emits headers and test
 streams into caller-provided storage. There is no public video encoder yet.
 

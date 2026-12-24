@@ -13,6 +13,7 @@ const DECODER: &str = "rsmpeg2videodec";
 struct Fixture {
     dir: PathBuf,
     library: PathBuf,
+    version: u8,
 }
 
 impl Drop for Fixture {
@@ -33,7 +34,11 @@ impl Fixture {
             .expect("build gst-plugin-mpeg2rs with the same Cargo profile first");
         let dir = env::temp_dir().join(format!("mpeg2-gst-{label}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        Self { dir, library }
+        Self {
+            dir,
+            library,
+            version: 2,
+        }
     }
 
     fn run(&self, tool: &str, args: &str) -> String {
@@ -54,7 +59,12 @@ impl Fixture {
     }
 
     fn decode(&self, source: &str, parser: &str, label: &str, raw_caps: &str) -> Vec<u64> {
-        self.decode_with(source, parser, "avdec_mpeg2video", label, raw_caps)
+        let decoder = if self.version == 1 {
+            "avdec_mpegvideo"
+        } else {
+            "avdec_mpeg2video"
+        };
+        self.decode_with(source, parser, decoder, label, raw_caps)
     }
 
     fn decode_with(
@@ -67,10 +77,11 @@ impl Fixture {
     ) -> Vec<u64> {
         // A message per decoded frame associates its presentation timestamp
         // with the exact bytes on disk, even when the decoder reorders B-frames.
+        let version = self.version;
         let messages = self.run(
             "gst-launch-1.0",
             &format!(
-                "-m {source} ! {parser} ! video/mpeg,mpegversion=2,parsed=true !
+                "-m {source} ! {parser} ! video/mpeg,mpegversion={version},parsed=true !
                 {decoder} ! {raw_caps} !
                 multifilesink post-messages=true location={label}-%02d.yuv"
             ),
@@ -390,20 +401,22 @@ fn live_input_matches_the_same_transport_stream_decoded_from_disk() {
 // DTS and PTS using the original picture headers, independent of our parser.
 // H.262 §6.3.9 counts temporal_reference in display order within a GOP.
 fn mux_in_display_time(fixture: &Fixture, closed: bool) {
+    let version = fixture.version;
+    let format = if version == 1 { 0 } else { 3 };
     fixture.run(
         "gst-launch-1.0",
         &format!(
             "-q videotestsrc num-buffers={FRAMES} pattern=ball motion=sweep !
              video/x-raw,format=I420,width=352,height=288,framerate=25/1 !
-             mpeg2enc format=3 b-per-refframe=2 closed-gop={closed}
+             mpeg2enc format={format} b-per-refframe=2 closed-gop={closed}
              min-gop-size=12 max-gop-size=12 ! mpegvideoparse !
              multifilesink location=au-%02d.m2v"
         ),
     );
     let mut mux = gst_check::Harness::new_parse("identity ! mpegtsmux");
-    mux.set_src_caps_str(
-        "video/mpeg,mpegversion=2,parsed=true,systemstream=false,width=352,height=288,framerate=25/1",
-    );
+    mux.set_src_caps_str(&format!(
+        "video/mpeg,mpegversion={version},parsed=true,systemstream=false,width=352,height=288,framerate=25/1",
+    ));
     let mut base = 0;
     let mut display = Vec::new();
     let mut leading = false;
@@ -448,8 +461,19 @@ fn mux_in_display_time(fixture: &Fixture, closed: bool) {
 #[test]
 #[ignore = "requires the built plugin, GStreamer tools, mpeg2enc, mpegtsmux and libav"]
 fn b_picture_pixels_and_timestamps_match_libav_for_open_and_closed_groups() {
+    check_reordered(Fixture::new("reordered"));
+}
+
+#[test]
+#[ignore = "requires the built plugin, GStreamer tools, mpeg2enc, mpegtsmux and libav"]
+fn mpeg1_transport_matches_libav_for_open_and_closed_groups() {
+    let mut fixture = Fixture::new("mpeg1-reordered");
+    fixture.version = 1;
+    check_reordered(fixture);
+}
+
+fn check_reordered(fixture: Fixture) {
     gst::init().unwrap();
-    let fixture = Fixture::new("reordered");
     for closed in [false, true] {
         mux_in_display_time(&fixture, closed);
         let expected = fixture.decode(

@@ -1,4 +1,4 @@
-//! Frame MPEG-2 elementary video with the storage and scheduling of GstBaseParse.
+//! Frame MPEG-1/2 elementary video with the storage and scheduling of GstBaseParse.
 use gst::{BufferFlags, ClockTime, Fraction, glib};
 use gst_base::{BaseParseFrame, BaseParseFrameFlags, prelude::*, subclass::prelude::*};
 use mpeg2::video::{AccessUnit, Color, Parser, Sequence, Step};
@@ -23,9 +23,9 @@ impl ObjectSubclass for VideoParse {
 impl ObjectImpl for VideoParse {}
 impl GstObjectImpl for VideoParse {}
 
-fn video_caps() -> gst::caps::Builder<gst::caps::NoFeature> {
+pub(super) fn template_caps() -> gst::caps::Builder<gst::caps::NoFeature> {
     gst::Caps::builder("video/mpeg")
-        .field("mpegversion", 2i32)
+        .field("mpegversion", gst::IntRange::new(1i32, 2))
         .field("systemstream", false)
 }
 
@@ -33,9 +33,9 @@ impl ElementImpl for VideoParse {
     fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
         static METADATA: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
             gst::subclass::ElementMetadata::new(
-                "Rust MPEG-2 video parser",
+                "Rust MPEG-1/2 video parser",
                 "Codec/Parser/Video",
-                "Frame MPEG-2 elementary video and report sequence changes",
+                "Frame MPEG-1/2 elementary video and report sequence changes",
                 "mpeg2-rs contributors",
             )
         });
@@ -45,8 +45,8 @@ impl ElementImpl for VideoParse {
     fn pad_templates() -> &'static [gst::PadTemplate] {
         use gst::{PadDirection::*, PadPresence::Always};
         static PADS: LazyLock<[gst::PadTemplate; 2]> = LazyLock::new(|| {
-            let sink = video_caps().build();
-            let src = video_caps().field("parsed", true).build();
+            let sink = template_caps().build();
+            let src = template_caps().field("parsed", true).build();
             [
                 gst::PadTemplate::new("sink", Sink, Always, &sink).unwrap(),
                 gst::PadTemplate::new("src", Src, Always, &src).unwrap(),
@@ -125,8 +125,28 @@ fn fraction((n, d): (u32, u32)) -> Fraction {
     Fraction::new(n as i32, d as i32)
 }
 
+// A complete MPEG-2 sequence always carries profile_and_level_indication.
+// MPEG-1 signals pel aspect ratio instead of display aspect ratio (H.262 D.9.8).
+pub(super) fn pixel_aspect_ratio(seq: Sequence) -> Option<Fraction> {
+    if seq.profile_and_level.is_some() {
+        seq.pixel_aspect_ratio()
+    } else {
+        seq.mpeg1_pixel_aspect_ratio()
+    }
+    .map(fraction)
+}
+
 fn output_caps(seq: Sequence, rate: Fraction) -> gst::Caps {
-    let mut caps = video_caps()
+    let mut caps = gst::Caps::builder("video/mpeg")
+        .field(
+            "mpegversion",
+            if seq.profile_and_level.is_some() {
+                2i32
+            } else {
+                1
+            },
+        )
+        .field("systemstream", false)
         .field("parsed", true)
         .field("width", i32::from(seq.width))
         .field("height", i32::from(seq.height))
@@ -139,8 +159,8 @@ fn output_caps(seq: Sequence, rate: Fraction) -> gst::Caps {
                 "mixed"
             },
         );
-    if let Some(par) = seq.pixel_aspect_ratio() {
-        caps = caps.field("pixel-aspect-ratio", fraction(par));
+    if let Some(par) = pixel_aspect_ratio(seq) {
+        caps = caps.field("pixel-aspect-ratio", par);
     }
     // H.262 §8.2. Escape combinations do not follow the regular bit layout.
     if let Some(code @ 0..=127) = seq.profile_and_level {
@@ -205,7 +225,7 @@ fn set_picture_metadata(buffer: &mut gst::BufferRef, unit: AccessUnit) {
     set_field_flags(buffer, pic);
     buffer.unset_flags(BufferFlags::DELTA_UNIT);
     buffer.set_flags(BufferFlags::MARKER);
-    if pic.coding_type != 1 {
+    if !matches!(pic.coding_type, 1 | 4) {
         buffer.set_flags(BufferFlags::DELTA_UNIT);
     }
 

@@ -76,6 +76,11 @@ impl<T> DisplayDecoder<T> {
         self.first_tag.as_ref()
     }
 
+    /// Coding parameters of a completed picture waiting for display.
+    pub fn pending_picture(&self) -> Option<super::Picture> {
+        self.pending.as_ref().map(|(_, info)| info.picture)
+    }
+
     /// Format of the delayed reference picture. When switching to a
     /// low-delay sequence, [`Self::push`] may first return the last picture
     /// of the old sequence. If this reports `low_delay`, [`Self::drain`]
@@ -85,8 +90,9 @@ impl<T> DisplayDecoder<T> {
     }
 
     /// Decode one picture. A B-picture is ready immediately. An I- or
-    /// P-picture releases the previous reference for display. In a low-delay
-    /// sequence pictures are ready immediately if no older output is pending.
+    /// P-picture releases the previous reference for display. MPEG-1 D
+    /// pictures and low-delay pictures are ready immediately if no older
+    /// output is pending.
     /// The first field of a pair returns `None`. Its tag follows the woven
     /// frame and the second tag is dropped. A rejected input discards any
     /// unpaired field but never overwrites completed pending output.
@@ -108,7 +114,7 @@ impl<T> DisplayDecoder<T> {
         if info.picture.coding_type == 3 {
             return Ok(Some((tag, info.frame(&self.decoder.b_pixels))));
         }
-        if info.sequence.low_delay && self.pending.is_none() {
+        if (info.sequence.low_delay || info.picture.coding_type == 4) && self.pending.is_none() {
             return Ok(Some((tag, info.frame(&self.decoder.latest))));
         }
         Ok(self

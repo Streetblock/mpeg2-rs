@@ -1,4 +1,5 @@
-//! MPEG-2 video elementary streams (ITU-T H.262, §§6.2–6.3).
+//! MPEG-1 and MPEG-2 video elementary streams (ISO/IEC 11172-2 §2.4,
+//! ITU-T H.262 §§6.2–6.3).
 //!
 //! [`Parser`] finds coded pictures independently of PES boundaries. The
 //! caller retains the input. No frame storage or decoder is required.
@@ -53,6 +54,17 @@ pub fn start_code(data: &[u8]) -> Option<(usize, u8)> {
     None
 }
 
+/// MPEG-1 fields not present in the MPEG-2 decoding process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mpeg1 {
+    /// The sequence header signals constrained parameters. The flag alone
+    /// does not establish that the stream meets all the constraints.
+    pub constrained_parameters: bool,
+    /// Full-pixel motion flags, forward then backward. Inactive directions
+    /// are false. The corresponding range codes are in [`Picture::f_code`].
+    pub full_pel: [bool; 2],
+}
+
 /// A delimited coded picture and its in-band configuration.
 /// A field picture represents a single field. Slice headers are checked,
 /// but the coded macroblocks remain opaque until decoding.
@@ -66,8 +78,11 @@ pub struct AccessUnit {
     pub sequence: Sequence,
     /// Group header immediately preceding this picture, if present.
     pub gop: Option<Gop>,
-    /// Picture header and picture coding extension.
+    /// Picture header and, for MPEG-2, the picture coding extension.
     pub picture: Picture,
+    /// Present only for MPEG-1. Use [`Sequence::mpeg1_pixel_aspect_ratio`]
+    /// for the pixel aspect ratio in this case.
+    pub mpeg1: Option<Mpeg1>,
     /// Number of slice start codes with valid slice headers.
     pub slices: usize,
 }
@@ -110,12 +125,19 @@ struct Pending {
     sequence: Option<Sequence>,
     gop: Option<Gop>,
     picture: Option<Picture>,
+    mpeg1: Option<Mpeg1>,
     picture_offset: usize,
-    coding_extension: bool,
+    picture_ready: bool,
     slices: usize,
 }
 
-/// Incrementally frame a caller-owned MPEG-2 video stream.
+struct Active {
+    sequence: Sequence,
+    constrained_parameters: bool,
+    d_only: bool,
+}
+
+/// Incrementally frame a caller-owned MPEG-1 or MPEG-2 video stream.
 ///
 /// Pass the unconsumed prefix again after [`Step::NeedMore`], with further
 /// input appended. The parser resumes at the last possible start code. At
@@ -132,7 +154,7 @@ struct Pending {
 /// ```
 pub struct Parser {
     limit: usize,
-    active: Option<Sequence>,
+    active: Option<Active>,
     pending: Pending,
 }
 
@@ -202,7 +224,7 @@ impl Parser {
                     } else {
                         end
                     };
-                    if let Err(reason) = self.read_body(&data[..size]) {
+                    if let Err(reason) = self.read_body(&data[..size], None) {
                         return self.reject(size, reason);
                     }
                     return self.finish(size, false);
@@ -227,7 +249,7 @@ impl Parser {
                     self.active = None;
                 }
             } else {
-                if let Err(reason) = self.read_body(&data[..pos]) {
+                if let Err(reason) = self.read_body(&data[..pos], Some(code)) {
                     return self.reject(pos, reason);
                 }
                 match code {
@@ -246,7 +268,6 @@ impl Parser {
 
     fn finish(&mut self, size: usize, ended: bool) -> Step {
         let state = core::mem::take(&mut self.pending);
-        let sequence = state.sequence.or(self.active);
         if ended {
             self.active = None;
         }
@@ -256,12 +277,16 @@ impl Parser {
                 reason: Reject::TooLarge,
             };
         }
-        if let (Some(sequence), Some(picture)) = (sequence, state.picture)
-            && state.coding_extension
+        if let (Some(sequence), Some(picture)) = (state.sequence, state.picture)
+            && state.picture_ready
             && state.slices != 0
         {
             if !ended {
-                self.active = Some(sequence);
+                self.active = Some(Active {
+                    sequence,
+                    constrained_parameters: state.mpeg1.is_some_and(|m| m.constrained_parameters),
+                    d_only: picture.coding_type == 4,
+                });
             }
             return Step::Picture(AccessUnit {
                 size,
@@ -269,6 +294,7 @@ impl Parser {
                 sequence,
                 gop: state.gop,
                 picture,
+                mpeg1: state.mpeg1,
                 slices: state.slices,
             });
         }
@@ -279,31 +305,66 @@ impl Parser {
     }
 
     // H.262 §6.2.2. Headers are only parsed after the body is delimited.
-    fn read_body(&mut self, data: &[u8]) -> Result<(), Reject> {
+    fn read_body(&mut self, data: &[u8], next: Option<u8>) -> Result<(), Reject> {
         let p = &mut self.pending;
         let (offset, code) = p.code.ok_or(Reject::Incomplete)?;
         let body = &data[offset + 4..];
         // The two mandatory extensions immediately follow their headers.
         // Only then may optional extensions and user data be skipped.
-        if (p.sequence.is_some_and(|s| s.profile_and_level.is_none())
+        if (p.mpeg1.is_none()
+            && p.sequence.is_some_and(|s| s.profile_and_level.is_none())
             && (code != 0xb5 || body.first().is_none_or(|b| b >> 4 != 1)))
             || (p.picture.is_some()
-                && !p.coding_extension
+                && !p.picture_ready
                 && (code != 0xb5 || body.first().is_none_or(|b| b >> 4 != 8)))
         {
             return Err(Reject::Incomplete);
         }
         match code {
-            0xb3 => p.sequence = Some(sequence(body).map_err(Reject::Header)?),
+            0xb3 => {
+                // H.262 §6.1.1.6. Select syntax only at the sequence
+                // boundary. A damaged extension must never trigger fallback.
+                let mpeg1 = matches!(next, Some(0x00 | 0xb2 | 0xb8));
+                let (seq, constrained_parameters) =
+                    syntax::sequence_header(body, mpeg1).map_err(Reject::Header)?;
+                p.sequence = Some(seq);
+                p.mpeg1 = mpeg1.then_some(Mpeg1 {
+                    constrained_parameters,
+                    full_pel: [false; 2],
+                });
+            }
             0xb8 if p.gop.is_none() => p.gop = Some(gop(body).map_err(Reject::Header)?),
             0x00 => {
-                let seq = p.sequence.or(self.active).ok_or(Reject::Incomplete)?;
-                if seq.profile_and_level.is_none() {
-                    return Err(Reject::Incomplete);
+                if p.sequence.is_none() {
+                    let active = self.active.as_ref().ok_or(Reject::Incomplete)?;
+                    p.sequence = Some(active.sequence);
+                    p.mpeg1 = active
+                        .sequence
+                        .profile_and_level
+                        .is_none()
+                        .then_some(Mpeg1 {
+                            constrained_parameters: active.constrained_parameters,
+                            full_pel: [false; 2],
+                        });
                 }
-                p.picture = Some(picture(body).map_err(Reject::Header)?);
+                let (pic, full_pel) =
+                    syntax::picture_header(body, p.mpeg1.is_some()).map_err(Reject::Header)?;
+                if let Some(mpeg1) = &mut p.mpeg1 {
+                    // MPEG-1 D pictures form a sequence of their own.
+                    if self
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.d_only != (pic.coding_type == 4))
+                    {
+                        return Err(Reject::Header(Error::InvalidValue));
+                    }
+                    mpeg1.full_pel = full_pel;
+                    p.picture_ready = true;
+                }
+                p.picture = Some(pic);
                 p.picture_offset = offset;
             }
+            0xb5 if p.mpeg1.is_some() => return Err(Reject::Incomplete),
             0xb5 => match body.first().ok_or(Reject::Header(Error::Truncated))? >> 4 {
                 1 if p.picture.is_none() && p.gop.is_none() => {
                     let seq = p.sequence.as_mut().ok_or(Reject::Incomplete)?;
@@ -319,35 +380,32 @@ impl Parser {
                     }
                     display_extension(body, seq).map_err(Reject::Header)?;
                 }
-                8 if !p.coding_extension && p.slices == 0 => {
+                8 if !p.picture_ready && p.slices == 0 => {
                     let pic = p.picture.as_mut().ok_or(Reject::Incomplete)?;
                     picture_extension(body, pic).map_err(Reject::Header)?;
-                    let seq = p
-                        .sequence
-                        .as_ref()
-                        .or(self.active.as_ref())
-                        .ok_or(Reject::Incomplete)?;
+                    let seq = p.sequence.as_ref().ok_or(Reject::Incomplete)?;
                     if seq.progressive_sequence && !pic.progressive_frame {
                         return Err(Reject::Header(Error::InvalidValue));
                     }
-                    p.coding_extension = true;
+                    p.picture_ready = true;
                 }
                 // Quantisation matrices belong to the picture extension
                 // area, before the first slice (§6.2.2.2.1).
-                3 if !p.coding_extension || p.slices != 0 => return Err(Reject::Incomplete),
+                3 if !p.picture_ready || p.slices != 0 => return Err(Reject::Incomplete),
                 // Sequence scalability can change the slice syntax (§6.2.4).
                 5 => return Err(Reject::UnsupportedScalability),
                 1 | 2 | 8 => return Err(Reject::Incomplete),
                 _ => {} // Other extensions are delimited by the next start code.
             },
-            0x01..=0xaf if p.coding_extension => {
-                let seq = p
-                    .sequence
-                    .as_ref()
-                    .or(self.active.as_ref())
-                    .ok_or(Reject::Incomplete)?;
+            0x01..=0xaf if p.picture_ready => {
+                let seq = p.sequence.as_ref().ok_or(Reject::Incomplete)?;
                 let pic = p.picture.as_ref().ok_or(Reject::Incomplete)?;
-                let header = slice(code, body, seq).map_err(Reject::Header)?;
+                let header = if p.mpeg1.is_some() {
+                    syntax::mpeg1_slice(code, body)
+                } else {
+                    slice(code, body, seq)
+                }
+                .map_err(Reject::Header)?;
                 let rows = if pic.picture_structure != 3 {
                     seq.height.div_ceil(32)
                 } else if seq.progressive_sequence {

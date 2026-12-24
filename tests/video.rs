@@ -1,5 +1,8 @@
-//! Streaming invariants and recovery for non-scalable H.262 picture framing.
+//! Streaming invariants and recovery for MPEG-1 and non-scalable H.262 framing.
 use mpeg2::video::{AccessUnit, Error, Parser, Reject, Step, start_code};
+
+#[path = "pictures/mpeg1.rs"]
+mod mpeg1;
 
 const SEQ: &[u8] = &[0, 0, 1, 0xb3, 0x2d, 2, 0x40, 0x23, 9, 0xc4, 0x23, 0x80];
 const EXT: &[u8] = &[0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0];
@@ -94,6 +97,73 @@ fn headers_follow_the_next_picture_and_sequence_end_closes_the_last() {
     assert_eq!(units[2].0, 2 + a.len() + 2 * b.len());
     for chunk in 1..bytes.len() {
         assert_eq!(scan(&bytes, chunk, 1024), units, "chunk {chunk}");
+    }
+}
+
+#[test]
+fn mpeg1_syntax_survives_fragmentation_and_changes_at_sequence_boundaries() {
+    let mut input = first();
+    for probe in [&mpeg1::IPB, &mpeg1::D_ONLY] {
+        let bytes = mpeg1::stream(probe);
+        let units = scan(&bytes, 1, 1024);
+        assert_eq!(units.len(), probe.expected.len(), "{}", probe.name);
+        for (index, (pos, unit)) in units.into_iter().enumerate() {
+            let header = if index == 0 { mpeg1::HEADER } else { 0 };
+            let end = if index + 1 == probe.pictures.len() {
+                END.len()
+            } else {
+                0
+            };
+            assert_eq!(pos + header, mpeg1::HEADER + index * mpeg1::SPACING);
+            assert_eq!(unit.size, header + mpeg1::SPACING + end);
+            assert_eq!(unit.picture_offset, header);
+            assert_eq!(unit.sequence.profile_and_level, None);
+            assert_eq!(
+                unit.mpeg1.unwrap().constrained_parameters,
+                probe.constrained
+            );
+            assert_eq!(unit.mpeg1.unwrap().full_pel, [false; 2]);
+            assert_eq!(
+                unit.picture.coding_type,
+                probe.expected.iter().find(|p| p.0 == index).unwrap().1
+            );
+        }
+        input.extend(bytes);
+    }
+    input.extend(first());
+    let expected = scan(&input, input.len(), 1024);
+    assert_eq!(expected.len(), 8);
+    assert!(expected[0].1.mpeg1.is_none() && expected[7].1.mpeg1.is_none());
+    for chunk in 1..input.len() {
+        assert_eq!(scan(&input, chunk, 1024), expected, "chunk {chunk}");
+    }
+}
+
+#[test]
+fn d_pictures_cannot_mix_with_other_types_or_carry_mpeg2_extensions() {
+    let d = mpeg1::D_ONLY.pictures[0];
+    for (first, next) in [(d, mpeg1::IPB.pictures[0]), (mpeg1::IPB.pictures[0], d)] {
+        let mut parser = Parser::new();
+        let start = [SEQ, GROUP, first].concat();
+        assert!(matches!(parser.parse(&start, true), Step::Picture(_)));
+        assert!(matches!(
+            parser.parse(next, true),
+            Step::Skip {
+                reason: Reject::Header(Error::InvalidValue),
+                ..
+            }
+        ));
+        assert!(matches!(parser.parse(first, true), Step::Picture(_)));
+        parser.reset();
+        assert!(matches!(parser.parse(first, true), Step::Skip { .. }));
+    }
+    for damaged in [
+        [SEQ, EXT, d].concat(),
+        [SEQ, &d[..8], CODING, &d[8..]].concat(),
+        [SEQ, &EXT[..6], INTRA, SLICE].concat(),
+        [SEQ, EXT, INTRA, SLICE].concat(),
+    ] {
+        assert!(scan(&damaged, 1, 1024).is_empty());
     }
 }
 
@@ -207,9 +277,12 @@ fn mutations_preserve_chunk_independence_and_forward_progress() {
         seed ^= seed << 17;
         seed as usize
     };
-    let original = [first().as_slice(), INTRA, CODING, SLICE, END, &first()].concat();
+    let originals = [
+        [first().as_slice(), INTRA, CODING, SLICE, END, &first()].concat(),
+        [mpeg1::stream(&mpeg1::IPB), mpeg1::stream(&mpeg1::D_ONLY)].concat(),
+    ];
     for i in 0..cases {
-        let mut data = original.clone();
+        let mut data = originals[(i / 2) % originals.len()].clone();
         for _ in 0..1 + random() % 12 {
             let at = random() % data.len();
             match random() % 5 {

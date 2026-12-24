@@ -1,5 +1,5 @@
-//! Non-scalable H.262 I/P/B picture reconstruction (sections 6.2 and 7.1–7.6).
-use super::{AccessUnit, Parser, Picture, Sequence, Step, slice, start_code};
+//! Non-scalable H.262 and MPEG-1 picture reconstruction (H.262 §§6.2, 7.1–7.6, D.9).
+use super::{AccessUnit, Parser, Picture, Sequence, Step, slice, start_code, syntax::mpeg1_slice};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -39,12 +39,12 @@ impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotIntra => "picture type is not enabled for this decoder",
-            Self::MissingReference => "missing MPEG-2 reference frame",
+            Self::MissingReference => "missing video reference frame",
             Self::NeedSecondField => "waiting for the second MPEG-2 field",
-            Self::Unsupported => "unsupported MPEG-2 picture format",
-            Self::InvalidPicture => "invalid MPEG-2 picture or sequence",
-            Self::Truncated => "truncated MPEG-2 data",
-            Self::InvalidVlc => "invalid MPEG-2 code or coefficient",
+            Self::Unsupported => "unsupported video picture format",
+            Self::InvalidPicture => "invalid video picture or sequence",
+            Self::Truncated => "truncated video data",
+            Self::InvalidVlc => "invalid video code or coefficient",
             Self::Coverage => "incomplete or overlapping macroblocks",
             Self::Allocation => "could not reserve a picture buffer",
         })
@@ -106,7 +106,7 @@ pub struct Frame<'a> {
     pub cr: Plane<'a>,
 }
 
-/// Reconstruct MPEG-2 4:2:0 intra pictures up to 720 × 576.
+/// Reconstruct 4:2:0 intra pictures, including MPEG-1 DC-only pictures.
 ///
 /// The decoder reuses one padded picture buffer. Pass a coded picture or
 /// a field pair with its leading headers on each call. Feed P and B pictures
@@ -142,7 +142,7 @@ impl IntraDecoder {
         self.0.reset();
     }
 
-    /// Reconstruct one I-picture. Returns [`DecodeError::NeedSecondField`]
+    /// Reconstruct one I- or D-picture. Returns [`DecodeError::NeedSecondField`]
     /// after a first I-field. Use [`Self::push`] to handle field pairs.
     pub fn decode(&mut self, data: &[u8]) -> Result<Frame<'_>, DecodeError> {
         self.push(data)?.ok_or(DecodeError::NeedSecondField)
@@ -157,7 +157,8 @@ impl IntraDecoder {
     }
 }
 
-/// Decode MPEG-2 4:2:0 I-, P- and B-pictures up to 720 × 576.
+/// Decode MPEG-2 4:2:0 I/P/B pictures up to 720 × 576 and MPEG-1
+/// I/P/B or D-only streams up to 768 × 576. Dimensions must be even.
 ///
 /// Supply complete access units in coded order, starting with a sequence
 /// header. Output borrows the current picture in **coded order**. For
@@ -288,7 +289,9 @@ impl Decoder {
     ) -> Result<Option<PictureInfo>, DecodeError> {
         let seq = unit.sequence;
         let pic = unit.picture;
-        if seq.width > 720
+        // H.262 D.9.10 permits 768-wide MPEG-1 constrained pictures.
+        let max_width = if unit.mpeg1.is_some() { 768 } else { 720 };
+        if seq.width > max_width
             || seq.height > 576
             || seq.chroma_format != 1
             || !seq.width.is_multiple_of(2)
@@ -302,13 +305,17 @@ impl Decoder {
             if (1..=0xaf).contains(&code) {
                 break;
             }
-            if let Err(e) = self.matrices.update(code, body) {
+            // MPEG-1 extension data has no H.262 quantisation semantics.
+            if (unit.mpeg1.is_none() || code == 0xb3)
+                && let Err(e) = self.matrices.update(code, body)
+            {
                 self.reset();
                 return Err(e);
             }
             sections.next();
         }
         let is_b = pic.coding_type == 3;
+        let independent = matches!(pic.coding_type, 1 | 4);
         let field = pic.picture_structure != 3;
         let ended = data.ends_with(&[0, 0, 1, 0xb7]);
         let header = data.starts_with(&[0, 0, 1, 0xb3]);
@@ -316,7 +323,7 @@ impl Decoder {
         // An independent entry point can recover from a missing partner.
         // Never join fields across a group or sequence boundary (§6.1.1).
         if header || unit.gop.is_some() {
-            if first.is_some() && pic.coding_type != 1 {
+            if first.is_some() && !independent {
                 self.discard_reference();
                 return Err(DecodeError::InvalidPicture);
             }
@@ -335,11 +342,20 @@ impl Decoder {
         if !is_b || ended {
             self.discard_reference();
         }
-        if (unit.gop.is_some() && pic.coding_type != 1) || (is_b && header) {
+        // Some MPEG-1 streams repeat the sequence and group headers
+        // before a P-picture. Tolerate continuous playback only with
+        // an intact matching anchor. This is never a random access point.
+        // H.262 §6.3.8 still requires an I-picture after an MPEG-2 GOP.
+        let continuation = unit.mpeg1.is_some()
+            && pic.coding_type == 2
+            && header
+            && have_latest
+            && unit.gop.is_some_and(|group| !group.broken_link);
+        if (unit.gop.is_some() && !independent && !continuation) || (is_b && header) {
             self.discard_reference();
             return Err(DecodeError::InvalidPicture);
         }
-        if intra_only && pic.coding_type != 1 {
+        if intra_only && !independent {
             return Err(DecodeError::NotIntra);
         }
         if (is_b && seq.low_delay)
@@ -371,7 +387,7 @@ impl Decoder {
         } else {
             2 * height.div_ceil(32)
         };
-        // At most 45 × 36 macroblocks of 384 bytes per buffer. Decode an
+        // At most 48 × 36 macroblocks of 384 bytes per buffer. Decode an
         // anchor into the *older* slot. Rotate only on success, so pending
         // display of the newest picture survives errors and format changes.
         let luma = columns * rows * 256;
@@ -421,7 +437,11 @@ impl Decoder {
         };
         for (code, body) in sections {
             match code {
-                1..=0xaf => surface.decode_slice(unit, code, body)?,
+                // Keep format selection outside the coefficient loop.
+                1..=0xaf if unit.mpeg1.is_some() => {
+                    surface.decode_slice::<true>(unit, code, body)?
+                }
+                1..=0xaf => surface.decode_slice::<false>(unit, code, body)?,
                 0xb7 => break,
                 _ => return Err(DecodeError::InvalidPicture),
             }
@@ -439,7 +459,7 @@ impl Decoder {
         }
         if !intra_only && !is_b {
             core::mem::swap(&mut self.latest, &mut self.previous);
-            if !ended {
+            if !ended && pic.coding_type != 4 {
                 // In an open GOP, leading B-pictures can still need the
                 // preceding group's final reference. A cut or closed group
                 // forbids using it, but backward-only prediction is valid
@@ -644,23 +664,39 @@ impl Surface<'_> {
         Ok(())
     }
 
-    fn decode_slice(&mut self, unit: AccessUnit, code: u8, body: &[u8]) -> Result<(), DecodeError> {
+    fn decode_slice<const MPEG1: bool>(
+        &mut self,
+        unit: AccessUnit,
+        code: u8,
+        body: &[u8],
+    ) -> Result<(), DecodeError> {
         let pic = unit.picture;
         let is_p = pic.coding_type == 2;
-        let header = slice(code, body, &unit.sequence).map_err(|_| DecodeError::InvalidPicture)?;
+        let header = if MPEG1 {
+            mpeg1_slice(code, body)
+        } else {
+            slice(code, body, &unit.sequence)
+        }
+        .map_err(|_| DecodeError::InvalidPicture)?;
         let mut bits = Bits {
             data: body,
             pos: header.header_bits,
         };
-        let row = usize::from(header.vertical_position) - 1;
+        let mut row = usize::from(header.vertical_position) - 1;
         let mut scale = transform::quantiser_scale(header.quantiser_scale_code, pic.q_scale_type);
         let initial_dc = [128i32 << pic.intra_dc_precision; 3];
         let mut dc = initial_dc;
         let mut predictors = Predictors::default();
-        let mut column = vlc::address(&mut bits)? - 1;
+        let mut column = vlc::address::<MPEG1>(&mut bits)? - 1;
         // The first increment locates this slice, never a run of skipped
-        // macroblocks. Slices must exactly cover each row (§6.1.2).
-        if column >= self.columns || row * self.columns + column != self.next {
+        // macroblocks. H.262 §6.1.2 ends a slice within the current row.
+        // MPEG-1 permits a slice to cover the rest of the picture (D.9.5).
+        let end = if MPEG1 {
+            self.planes[0].len() / 256
+        } else {
+            (row + 1) * self.columns
+        };
+        if self.next >= end || column >= self.columns || row * self.columns + column != self.next {
             return Err(DecodeError::Coverage);
         }
         loop {
@@ -692,11 +728,19 @@ impl Surface<'_> {
                 scale = transform::quantiser_scale(q, pic.q_scale_type);
             }
             let prediction = predictors.read(&mut bits, pic, modes, motion_type)?;
+            let convert = |prediction: Prediction| {
+                // D.9.7. PMVs stay in coded units, including for B skips.
+                // Convert to half samples only at the compensation boundary.
+                if MPEG1 && let Some(mpeg1) = unit.mpeg1 {
+                    return prediction.half_pel(mpeg1.full_pel);
+                }
+                prediction
+            };
             let pattern = if modes.intra {
                 0x3f
             } else {
                 dc = initial_dc;
-                self.predict(column, row, pic.picture_structure, &prediction)?;
+                self.predict(column, row, pic.picture_structure, &convert(prediction))?;
                 if modes.pattern {
                     vlc::coded_pattern(&mut bits)?
                 } else {
@@ -711,37 +755,49 @@ impl Surface<'_> {
                     scale,
                     pattern,
                 };
-                self.blocks(&mut bits, block, &mut dc, column, row)?;
+                self.blocks::<MPEG1>(&mut bits, block, &mut dc, column, row)?;
+                // MPEG-1 D pictures have a marker after the six DC codes.
+                if MPEG1 && pic.coding_type == 4 && bits.read(1)? != 1 {
+                    return Err(DecodeError::InvalidVlc);
+                }
             }
             self.next += 1;
             column += 1;
             if bits.at_padding() {
                 return Ok(());
             }
-            if column >= self.columns {
+            if self.next >= end {
                 return Err(DecodeError::Coverage);
             }
-            let skipped = vlc::address(&mut bits)? - 1;
+            let skipped = vlc::address::<MPEG1>(&mut bits)? - 1;
             if skipped != 0 {
                 if pic.coding_type == 1
                     || (!is_p && modes.intra)
                     || header.intra_slice
-                    || skipped >= self.columns - column
+                    || skipped >= end - self.next
                 {
                     return Err(DecodeError::Coverage);
                 }
-                let skip = predictors.skipped(pic, prediction)?;
+                let skip = convert(predictors.skipped(pic, prediction)?);
                 dc = initial_dc;
                 for _ in 0..skipped {
+                    if MPEG1 && column == self.columns {
+                        row += 1;
+                        column = 0;
+                    }
                     self.predict(column, row, pic.picture_structure, &skip)?;
                     self.next += 1;
                     column += 1;
                 }
             }
+            if MPEG1 && column == self.columns {
+                row += 1;
+                column = 0;
+            }
         }
     }
 
-    fn blocks(
+    fn blocks<const MPEG1: bool>(
         &mut self,
         bits: &mut Bits<'_>,
         mode: BlockMode,
@@ -775,10 +831,10 @@ impl Surface<'_> {
             };
             let plane = &mut self.planes[component][y * stride + x..];
             let mut block = [0i32; 64];
-            mode.coefficients(bits, luma, &mut dc[component], &mut block)?;
+            mode.coefficients::<MPEG1>(bits, luma, &mut dc[component], &mut block)?;
             let pitch = stride * step;
             if mode.intra {
-                let samples = transform::reconstruct(
+                let samples = transform::reconstruct::<MPEG1>(
                     &mut block,
                     &self.matrices.intra,
                     mode.scale,
@@ -789,7 +845,8 @@ impl Surface<'_> {
                     plane[start..start + 8].copy_from_slice(samples);
                 }
             } else {
-                let diff = transform::residual(&mut block, &self.matrices.inter, mode.scale);
+                let diff =
+                    transform::residual::<MPEG1>(&mut block, &self.matrices.inter, mode.scale);
                 for (line, residual) in diff.as_chunks::<8>().0.iter().enumerate() {
                     let start = line * pitch;
                     for (dst, &d) in plane[start..start + 8].iter_mut().zip(residual) {
@@ -811,7 +868,7 @@ struct BlockMode {
 }
 
 impl BlockMode {
-    fn coefficients(
+    fn coefficients<const MPEG1: bool>(
         &self,
         bits: &mut Bits<'_>,
         luma: bool,
@@ -830,12 +887,17 @@ impl BlockMode {
                 return Err(DecodeError::InvalidVlc);
             }
             block[0] = *predictor;
+            if MPEG1 && self.pic.coding_type == 4 {
+                return Ok(()); // No AC or EOB in D pictures (H.262 D.9.6).
+            }
         } else {
-            let (run, level) = vlc::first_coefficient(bits)?;
+            let (run, level) = vlc::first_coefficient::<MPEG1>(bits)?;
             pos = run;
             block[scan[pos]] = level; // Six-bit escape run, at most 63.
         }
-        while let Some((run, level)) = vlc::ac(bits, self.intra && self.pic.intra_vlc_format)? {
+        while let Some((run, level)) =
+            vlc::ac::<MPEG1>(bits, self.intra && self.pic.intra_vlc_format)?
+        {
             pos += run + 1;
             let &index = scan.get(pos).ok_or(DecodeError::InvalidVlc)?;
             block[index] = level;

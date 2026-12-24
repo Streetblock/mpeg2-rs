@@ -1,7 +1,7 @@
-//! Hand-built H.262 fields in wire order, independent of the bit reader.
+//! Hand-built MPEG-1 and MPEG-2 fields in wire order, independent of the bit reader.
 use mpeg2::video::{
-    Color, Error, Gop, display_extension, gop, picture, picture_extension, sequence,
-    sequence_extension, slice,
+    Color, Error, Gop, Parser, Reject, Step, display_extension, gop, picture, picture_extension,
+    sequence, sequence_extension, slice,
 };
 
 const PAL: [u8; 8] = [0x2d, 0x02, 0x40, 0x23, 0xff, 0xff, 0xe0, 0x00];
@@ -208,6 +208,111 @@ fn variable_picture_header_and_extra_information() {
     }
     assert_eq!(picture(&[0; 8]), Err(Error::InvalidValue));
     assert_eq!(picture(&[0, 0x0f, 0xff, 0xff]), Err(Error::Truncated));
+}
+
+#[test]
+fn version_selects_the_aspect_table_before_header_validation() {
+    let mut header = PAL;
+    for (code, ratio) in [
+        (1, (1, 1)),
+        (2, (2000, 1347)),
+        (8, (10000, 9157)),
+        (12, (200, 219)),
+        (14, (2000, 2403)),
+    ] {
+        header[3] = code << 4 | 3;
+        let data = [
+            &[0, 0, 1, 0xb3][..],
+            &header,
+            &[0, 0, 1, 0],
+            &INTRA,
+            &[0, 0, 1, 1, 0x2a],
+        ]
+        .concat();
+        let Step::Picture(unit) = Parser::new().parse(&data, true) else {
+            panic!("code {code}")
+        };
+        assert_eq!(unit.sequence.mpeg1_pixel_aspect_ratio(), Some(ratio));
+        if code > 4 {
+            assert_eq!(sequence(&header), Err(Error::InvalidValue));
+            let extended = [
+                &data[..12],
+                &[0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0],
+                &data[12..],
+            ]
+            .concat();
+            assert!(matches!(
+                Parser::new().parse(&extended, true),
+                Step::Skip {
+                    reason: Reject::Header(Error::InvalidValue),
+                    ..
+                }
+            ));
+        }
+    }
+    for code in [0, 15, 255] {
+        let mut seq = sequence(&PAL).unwrap();
+        seq.aspect_ratio_code = code;
+        assert_eq!(seq.mpeg1_pixel_aspect_ratio(), None);
+    }
+}
+
+#[test]
+fn mpeg1_motion_fields_and_extra_information_are_picture_local() {
+    let mut parser = Parser::new();
+    let b = pack(&[
+        (3, 10),
+        (3, 3),
+        (0xffff, 16),
+        (1, 1),
+        (6, 3),
+        (0, 1),
+        (2, 3),
+        (1, 1),
+        (0xaa, 8),
+        (0, 1),
+    ]);
+    let extra = pack(&[(5, 5), (1, 1), (0xfe, 8), (1, 1), (0x78, 8), (0, 1), (1, 1)]);
+    let data = [
+        &[0, 0, 1, 0xb3][..],
+        &PAL,
+        &[0, 0, 1, 0],
+        &b,
+        &[0, 0, 1, 1],
+        &extra,
+    ]
+    .concat();
+    let Step::Picture(u) = parser.parse(&data, true) else {
+        panic!()
+    };
+    assert_eq!(u.mpeg1.unwrap().full_pel, [true, false]);
+    assert_eq!(u.picture.f_code, [[6; 2], [2; 2]]);
+    for code in [0, 1, 7] {
+        let p = pack(&[(4, 10), (2, 3), (0xffff, 16), (0, 1), (code, 3), (0, 1)]);
+        let data = [&[0, 0, 1, 0][..], &p, &[0, 0, 1, 1, 0x2a]].concat();
+        let step = parser.parse(&data, true);
+        if code == 0 {
+            assert!(matches!(
+                step,
+                Step::Skip {
+                    reason: Reject::Header(Error::InvalidValue),
+                    ..
+                }
+            ));
+        } else {
+            let Step::Picture(u) = step else { panic!() };
+            assert_eq!(u.picture.f_code, [[code as u8; 2], [15; 2]]);
+            assert_eq!(u.mpeg1.unwrap().full_pel, [false; 2]);
+        }
+    }
+    let cut = [&[0, 0, 1, 0][..], &INTRA, &[0, 0, 1, 1, 0x2f]].concat();
+    assert!(matches!(
+        parser.parse(&cut, true),
+        Step::Skip {
+            reason: Reject::Header(Error::Truncated),
+            ..
+        }
+    ));
 }
 
 #[test]

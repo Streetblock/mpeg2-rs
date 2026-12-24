@@ -55,6 +55,10 @@ cargo test --locked --workspace --all-features
   und nach dem Umbau. Vergleiche Durchsatz und Speicherbedarf automatisiert und
   untersuche Regressionen. Dokumentiere bei neuen Pfaden den Ausgangswert.
   Für die Paketkennung siehe [PID-Benchmark](README.md#benchmark).
+- Halte ISO-Prüfdateien, Referenzprogramme und daraus erzeugte Bilddaten
+  außerhalb des Repositories. Kein ISO-Material in CI, Artefakten oder
+  KI-Eingaben. Nutze für automatisierte Tests eigene, reproduzierbare
+  Vektoren. Der [ISO-Vergleich](benchmarks/CONFORMANCE.md) läuft nur lokal.
 - Prüfe bei Abhängigkeitsänderungen und vor Releases die Lizenzen automatisiert
   mit `cargo deny --workspace --locked check licenses`, damit das Plugin erfasst ist.
   Prüfe außerdem die Hinweise für ausgelieferte

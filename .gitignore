@@ -1,1 +1,14 @@
 /target/
+
+# Local conformance archives, references and decoded media.
+/iso/
+ISO_IEC_13818-4_*/
+**/bitstreams/main-profile/
+*.bits.gz
+*.bit.gz
+*.bs.gz
+*.mpg.gz
+*.m1v
+*.m2v
+*.i420
+*.yuv

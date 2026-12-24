@@ -1,6 +1,6 @@
 //! Selected H.262 §§8.1–8.6 stream bounds. These diagnose the input.
 //! They must never turn into stricter admission rules for the decoder.
-use mpeg2::video::{Picture, Sequence, start_code};
+use mpeg2::video::{Mpeg1, Picture, Sequence, start_code};
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -45,6 +45,30 @@ fn base_rate(coded: &[u8]) -> bool {
         return false;
     };
     body.get(pos + 9).is_some_and(|b| b & 0x7f == 0)
+}
+
+// H.262 §8.1 and Annex D.9.10. MPEG-1 has no profile_and_level,
+// and the constrained case can be wider than Main Level. Check the
+// signalled class separately from the MPEG-2 frame/field restrictions.
+pub(super) fn mpeg1(seq: Sequence, p: Picture, legacy: Mpeg1) -> Result<(), &'static str> {
+    if p.coding_type == 4 {
+        if seq.width > MAIN.width || seq.height > MAIN.height {
+            return Err("D-picture dimensions");
+        }
+        return Ok(());
+    }
+    if !legacy.constrained_parameters {
+        return Err("MPEG-1 constrained_parameters_flag not set");
+    }
+    let blocks = u64::from(seq.width.div_ceil(16)) * u64::from(seq.height.div_ceil(16));
+    let (n, d) = seq.frame_rate;
+    if seq.width > 768 || seq.height > 576 || blocks > 396 {
+        return Err("MPEG-1 dimensions or macroblock count");
+    }
+    if u64::from(n) > 30 * u64::from(d) || blocks * u64::from(n) > 9_900 * u64::from(d) {
+        return Err("MPEG-1 picture or macroblock rate");
+    }
+    Ok(())
 }
 
 pub(super) fn check(seq: Sequence, p: Picture, coded: &[u8]) -> Result<(), &'static str> {
@@ -119,6 +143,24 @@ pub(super) fn check(seq: Sequence, p: Picture, coded: &[u8]) -> Result<(), &'sta
 mod tests {
     use super::*;
     use mpeg2::video::{picture, sequence};
+
+    #[test]
+    fn constrained_and_dc_only_have_distinct_limits() {
+        let mut seq = sequence(&[0x30, 0, 0x80, 0x13, 0, 3, 0x20, 0x0c]).unwrap();
+        let mut pic = picture(&[0, 0x0f, 0xff, 0xf8]).unwrap();
+        let mut legacy = Mpeg1 {
+            constrained_parameters: true,
+            full_pel: [false; 2],
+        };
+        assert_eq!(mpeg1(seq, pic, legacy), Ok(()));
+        seq.height = 144;
+        assert!(mpeg1(seq, pic, legacy).is_err());
+        seq.width = 352;
+        legacy.constrained_parameters = false;
+        assert!(mpeg1(seq, pic, legacy).is_err());
+        pic.coding_type = 4;
+        assert_eq!(mpeg1(seq, pic, legacy), Ok(()));
+    }
 
     #[test]
     fn signalled_bounds_and_cancelling_rate_extensions() {

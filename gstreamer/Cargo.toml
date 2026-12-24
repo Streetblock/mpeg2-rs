@@ -2,7 +2,7 @@
 name = "gst-plugin-mpeg2rs"
 version = "0.1.0"
 edition = "2024"
-description = "GStreamer MPEG-TS demultiplexer, MPEG-2 video parser and I/P/B decoder in Rust"
+description = "GStreamer MPEG-TS demultiplexer, MPEG-1/2 video parser and decoder in Rust"
 repository = "https://github.com/Streetblock/mpeg2-rs"
 license = "MIT OR Apache-2.0"
 publish = false

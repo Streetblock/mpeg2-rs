@@ -464,6 +464,32 @@ und PSNR blieben identisch. Der Decoder verarbeitet Feldvektoren in
 einer separaten Funktion. Bei unveränderter Vektorkomponente liest er
 nur das einzelne Codebit und spart den Tabellenzugriff.
 
+### M5e mit MPEG-1 und MPEG-2
+
+Der [Decodertest](examples/video.rs) verwendete für MPEG-2 die unveränderten
+progressiven und zeilenversetzten Ströme aus M5c und M5d. Die dritte Zeile
+verwendet 60 Bilder der selbst erzeugten [MPEG-1-Ballsequenz](../tests/mpeg1_reference.rs)
+mit 352 × 288 Pixeln. Die geringere Bildkomplexität und Datenrate erlauben
+keinen direkten Geschwindigkeitsvergleich der beiden Formate.
+
+| Datenstrom | M5d Bilder/s | M5e Bilder/s | M5d RSS, KiB | M5e RSS, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| MPEG-2 progressiv | 3.748 | 3.739 | 13.788 | 14.148 |
+| MPEG-2 mit Zeilensprung | 3.764 | 3.771 | 13.792 | 14.180 |
+| MPEG-1 progressiv | – | 8.649 | – | 11.276 |
+
+Mediane aus fünf Prozessen mit je sieben Zeitmessungen auf CPU 6 in
+wechselnder Reihenfolge. Die Abweichung im MPEG-2-Durchsatz blieb unter
+0,3 %. Der Median der Prozessmaxima stieg um 360 bzw. 388 KiB. Der Decoder
+verwendet weiterhin höchstens drei Bildpuffer. Die Prozessmessung umfasst
+auch Vergleichsdaten und Laufzeitbibliotheken.
+
+Der [Parser](../benches/video.rs) wuchs auf x86-64 von 160 auf 168 Byte.
+Auf CPU 2 ergaben fünf abwechselnde Läufe mit 512 synthetischen MPEG-2-Bildern
+bei 1.316 Byte je Eingabeblock 4.550 und 4.542 MiB/s, bei 16.384 Byte
+5.382 und 5.386 MiB/s. Die [Prüfergebnisse](CONFORMANCE.md) enthalten
+zusätzlich die Vergleiche mit libav und einem separat lizenzierten Filmclip.
+
 ### Frühere Vergleichsmessung mit Teststrom A (nur I-Bilder)
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen

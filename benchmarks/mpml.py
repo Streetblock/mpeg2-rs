@@ -54,7 +54,7 @@ def check(archive, args):
         else:
             command = [
                 "gst-launch-1.0", "-q", "filesrc", "location=input.m2v",
-                "!", "mpegvideoparse", "!", "avdec_mpeg2video", "max-threads=1",
+                "!", "mpegvideoparse", "!", "avdec_mpegvideo", "max-threads=1",
                 "!", "video/x-raw,format=I420", "!", "filesink", "location=reference.i420",
             ]
         result = subprocess.run(

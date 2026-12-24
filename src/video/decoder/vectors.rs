@@ -25,6 +25,19 @@ pub(super) enum Prediction {
     },
 }
 
+impl Prediction {
+    pub(super) fn half_pel(mut self, full_pel: [bool; 2]) -> Self {
+        if let Self::Frame { vectors, .. } = &mut self {
+            for (vector, double) in vectors.iter_mut().zip(full_pel) {
+                if double {
+                    *vector = vector.map(|component| component * 2);
+                }
+            }
+        }
+        self
+    }
+}
+
 // PMV[vector slot][prediction direction][component]. In a frame picture
 // the predictors always use frame units, including after field prediction.
 #[derive(Default)]

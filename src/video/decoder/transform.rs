@@ -54,7 +54,7 @@ pub(super) fn quantiser_scale(code: u8, nonlinear: bool) -> i32 {
 
 /// Convert the predicted DC value and signed levels to intra samples.
 /// The input block is scratch space for the reconstructed coefficients.
-pub(super) fn reconstruct(
+pub(super) fn reconstruct<const MPEG1: bool>(
     block: &mut [i32; 64],
     matrix: &[u8; 64],
     scale: i32,
@@ -67,8 +67,13 @@ pub(super) fn reconstruct(
     if dc & 7 == 0 && block[1..].iter().all(|&level| level == 0) {
         // Mismatch adds less than a quarter sample at every position.
         // An integer DC output therefore rounds to a flat block.
-        block[63] = 1;
+        block[63] = i32::from(!MPEG1);
         return [(dc / 8).clamp(0, 255) as u8; 64];
+    }
+
+    if MPEG1 {
+        mpeg1_inverse(&mut block[1..], &matrix[1..], scale, true);
+        return idct(block);
     }
 
     // H.262 §7.4.2.3 with k = 0. Signed division truncates towards zero.
@@ -86,7 +91,15 @@ pub(super) fn reconstruct(
 // H.262 §§7.4.2.3–7.4.4. Non-intra blocks code all 64 coefficients
 // alike, including position zero. The offset has the sign of the level.
 // (2 * 2047 + 1) * 255 * 112 fits in i32. Division truncates toward zero.
-pub(super) fn residual(block: &mut [i32; 64], matrix: &[u8; 64], scale: i32) -> [i16; 64] {
+pub(super) fn residual<const MPEG1: bool>(
+    block: &mut [i32; 64],
+    matrix: &[u8; 64],
+    scale: i32,
+) -> [i16; 64] {
+    if MPEG1 {
+        mpeg1_inverse(block, matrix, scale, false);
+        return idct_samples(block, |v| v.clamp(-256, 255) as i16);
+    }
     let mut parity = 0;
     for (level, &weight) in block.iter_mut().zip(matrix) {
         let odd = 2 * *level + level.signum();
@@ -96,6 +109,22 @@ pub(super) fn residual(block: &mut [i32; 64], matrix: &[u8; 64], scale: i32) -> 
     block[63] ^= 1 ^ (parity & 1);
     // Keep signed differences until the prediction has been added.
     idct_samples(block, |v| v.clamp(-256, 255) as i16)
+}
+
+// ISO/IEC 11172-2 §2.4.4 and H.262 D.9.1. The shared linear scale
+// is already twice quantiser_scale_code. Oddify each nonzero coefficient
+// towards zero before saturation, without the MPEG-2 block parity toggle.
+fn mpeg1_inverse(block: &mut [i32], matrix: &[u8], scale: i32, intra: bool) {
+    for (level, &weight) in block.iter_mut().zip(matrix) {
+        let v = 2 * *level + if intra { 0 } else { level.signum() };
+        let value = v * i32::from(weight) * scale / 32;
+        let odd = if value & 1 == 0 {
+            value - value.signum()
+        } else {
+            value
+        };
+        *level = odd.clamp(-2048, 2047);
+    }
 }
 
 // One axis of Annex A's separable IDCT. Constants are
@@ -190,7 +219,7 @@ mod tests {
             for value in 0..=255 {
                 let mut block = [0; 64];
                 block[0] = value << precision;
-                let samples = reconstruct(&mut block, &DEFAULT_INTRA, 112, precision);
+                let samples = reconstruct::<false>(&mut block, &DEFAULT_INTRA, 112, precision);
                 assert_eq!(samples, [value as u8; 64]);
                 assert_eq!((block[0], block[63]), (value * 8, 1));
             }
@@ -202,13 +231,13 @@ mod tests {
         let mut block = [0; 64];
         block[..4].copy_from_slice(&[128, 1, -1, 3]);
         block[63] = -3;
-        reconstruct(&mut block, &[31; 64], 1, 0);
+        reconstruct::<false>(&mut block, &[31; 64], 1, 0);
         assert_eq!(&block[..4], &[1024, 1, -1, 5]);
         assert_eq!(block[63], -6); // -5 before even-sum correction.
         block.fill(0);
         block[1] = 2047;
         block[2] = -2047;
-        reconstruct(&mut block, &[255; 64], 112, 0);
+        reconstruct::<false>(&mut block, &[255; 64], 112, 0);
         assert_eq!((block[1], block[2], block[63]), (2047, -2048, 0));
     }
 
@@ -223,18 +252,35 @@ mod tests {
     }
 
     #[test]
+    fn mpeg1_oddifies_per_coefficient_before_clipping() {
+        let mut block = [0; 64];
+        block[..6].copy_from_slice(&[128, 1, -1, 0, 255, -255]);
+        reconstruct::<true>(&mut block, &[16; 64], 16, 0);
+        assert_eq!(&block[..6], &[1024, 15, -15, 0, 2047, -2048]);
+        assert_eq!(block[63], 0);
+        block = [0; 64];
+        block[..3].copy_from_slice(&[1, -1, 2]);
+        residual::<true>(&mut block, &[16; 64], 16);
+        assert_eq!(&block[..3], &[23, -23, 39]);
+        assert_eq!(block[63], 0);
+    }
+
+    #[test]
     fn inter_dequantisation_preserves_sign_and_zero_before_mismatch() {
         let mut block = [0; 64];
         block[..5].copy_from_slice(&[-2, 0, 1, -1, 2]);
-        residual(&mut block, &[31; 64], 1);
+        residual::<false>(&mut block, &[31; 64], 1);
         assert_eq!(&block[..5], &[-4, 0, 2, -2, 4]);
         assert_eq!(block[63], 1);
         for sign in [-1, 1] {
             let mut block = [0; 64];
             block[0] = sign * 2;
-            assert_eq!(residual(&mut block, &[16; 64], 16), [sign as i16 * 5; 64]);
+            assert_eq!(
+                residual::<false>(&mut block, &[16; 64], 16),
+                [sign as i16 * 5; 64]
+            );
             block[0] = sign * 2047;
-            residual(&mut block, &[255; 64], 112);
+            residual::<false>(&mut block, &[255; 64], 112);
             assert_eq!(block[0], if sign < 0 { -2048 } else { 2047 });
         }
     }
