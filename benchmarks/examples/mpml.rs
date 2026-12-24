@@ -8,6 +8,8 @@ use std::{env, fs::File, process::ExitCode};
 
 #[path = "mpml/headers.rs"]
 mod headers;
+#[path = "mpml/vbv.rs"]
+mod vbv;
 
 #[derive(Default)]
 struct Stats {
@@ -21,6 +23,7 @@ struct Stats {
     prediction_max: u8,
     prediction_violations: u64,
     prediction_indeterminate: u64,
+    vbv: vbv::Verifier,
     worst_peak: [u8; 3],
     worst_mean: [f64; 3],
 }
@@ -51,7 +54,7 @@ impl Stats {
         } else if self.headers != 0 {
             Some("profile")
         } else {
-            None
+            self.vbv.warning()
         }
     }
 }
@@ -183,16 +186,19 @@ fn run<R: Read>(
                 .ok_or("missing prediction_count report")?,
             offset,
         );
+        stats.vbv.push(unit, offset, stats.coded);
         stats.coded += 1;
         stats.fields += usize::from(unit.picture.picture_structure != 3);
         offset += unit.size;
         if coded.ends_with(&[0, 0, 1, 0xb7]) {
+            stats.vbv.finish();
             if let Some((tag, frame)) = decoder.drain() {
                 emit(tag, frame, stats)?;
             }
             group += 1;
         }
     }
+    stats.vbv.finish();
     if decoder.pending_field().is_some() {
         return Err("unpaired final field".into());
     }
@@ -262,6 +268,7 @@ fn execute() -> Result<ExitCode, String> {
         stats.prediction_violations,
         stats.prediction_indeterminate
     );
+    stats.vbv.print();
     if compared {
         println!(
             "peak_y_cb_cr={:?} worst_frame_mae_y_cb_cr={:.8?}",
@@ -308,6 +315,65 @@ mod tests {
         0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8, 0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0x41, 0x80, 0, 0, 1, 1,
         0x13, 0x34, 0xa5, 0x2a, 0xa2,
     ];
+
+    // At 400 bit/s and 25 Hz just two bytes arrive between removals.
+    // With vbv_delay = 0xffff the first picture gets the full 2048 bytes.
+    fn small_buffer_key() -> Vec<u8> {
+        let mut unit = KEY.to_vec();
+        unit[8..12].copy_from_slice(&[0, 0, 0x60, 8]);
+        unit
+    }
+
+    #[test]
+    fn vbv_counts_stuffing_and_end_code_but_not_external_padding() {
+        for size in [2048, 2049] {
+            let mut coded = small_buffer_key();
+            coded.resize(size - 4, 0);
+            coded.extend([0, 0, 1, 0xb7, 0, 0, 0]);
+            let mut stats = Stats::default();
+            run::<&[u8]>(&coded, None, &mut stats).unwrap();
+            assert_eq!((stats.frames, stats.padding), (1, 3));
+            assert_eq!(stats.input_warning(), (size > 2048).then_some("vbv"));
+        }
+    }
+
+    #[test]
+    fn vbv_restarts_at_sequence_end_but_not_at_a_repeated_header() {
+        for ended in [false, true] {
+            let mut coded = small_buffer_key();
+            let mut second = small_buffer_key();
+            if ended {
+                coded.resize(2044, 0);
+                coded.extend([0, 0, 1, 0xb7]);
+            } else {
+                coded.resize(2048, 0);
+                second[27] |= 0x40; // temporal_reference = 1
+            }
+            coded.extend(second);
+            let mut stats = Stats::default();
+            run::<&[u8]>(&coded, None, &mut stats).unwrap();
+            assert_eq!(stats.frames, 2);
+            assert_eq!(stats.input_warning(), (!ended).then_some("vbv"));
+        }
+    }
+
+    #[test]
+    fn vbv_warning_at_eof_preserves_profile_and_pixel_errors() {
+        let mut coded = small_buffer_key();
+        coded.resize(2049, 0);
+        coded[7] = 0x83; // reserved aspect ratio
+        let mut stats = Stats::default();
+        let bad = Reference {
+            input: &[0; 384][..],
+            peak: 0,
+            mean: 0.0,
+            failed: None,
+        };
+        let error = run(&coded, Some(bad), &mut stats).unwrap_err();
+        assert!(error.contains("frame 0 Y"), "{error}");
+        assert_eq!(stats.vbv.warning(), Some("vbv"));
+        assert_eq!(stats.input_warning(), Some("profile"));
+    }
 
     #[test]
     fn prediction_warnings_preserve_frame_count_and_pixel_checks() {

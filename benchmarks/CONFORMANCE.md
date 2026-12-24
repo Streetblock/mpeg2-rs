@@ -1,6 +1,6 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5i. Die Abnahme ist offen.**
+**Stand 24. Dezember 2026, M5j. Die Abnahme ist offen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
 (`a5c1356`) scheiterten beide [eigenen MPEG-1-Proben](../tests/pictures/mpeg1.rs)
@@ -292,7 +292,102 @@ nicht. Die Mittelwerte werden zusätzlich statistisch geprüft.
 **Offen bleibt der formale Abgleich** der DC-Fälle und der langen
 Prüfreihen mit dem vollständigen Wortlaut der Anhänge A und B von
 ISO/IEC 23002-1. M5i ändert ausschließlich Tests und Dokumentation.
-Die Ergebnisse der ISO-Prüfströme stammen weiterhin aus M5h.
+
+## Videopuffer und Eingangsrate
+
+M5j prüft den **Eingabestrom**. Die [VBV-Simulation](examples/mpml/vbv.rs)
+berechnet den Füllstand des hypothetischen Videopuffers nach
+[H.262, Anhang C](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=161).
+Sie läuft im lokalen Prüfprogramm. Der Decoder und das GStreamer-Plugin
+bleiben unverändert. Die Zeit für die Decodierung auf der CPU geht
+in diese Rechnung nicht ein.
+
+### Lokaler Vergleich mit M5i
+
+Alle 43 regulären Archive bestanden die Prüfsummenkontrolle. Die
+1.475 I420-Bilder blieben in Anzeigereihenfolge bytegleich. Dazu haben
+wir M5i (`98844c6`) und M5j mit denselben lokalen Ausgaben aus M5h
+verglichen, mit den Grenzen 0 für Einzelfehler und Ebenen-MAE. Die
+sechs MPEG-1-Ströme mit 287 codierten Einheiten fallen außerhalb der
+VBV-Prüfung nach H.262. Die übrigen 37 Ströme enthalten 1.378 codierte
+Einheiten einschließlich einzeln codierter Halbbilder. MSSG und die
+fünf zusätzlichen Grenzfälle wurden für M5j nicht erneut ausgeführt.
+
+| Prüfung | Ohne Befund | Grenzwert verletzt | Anfangszeit entscheidend |
+| --- | ---: | ---: | ---: |
+| Pufferbelegung bei den signalisierten Zeiten | 28 | 2 | 7 |
+| Eingangsrate zwischen Bildstartcodes | 3 | 28 | 3 |
+| Beide Bedingungen im selben Zeitablauf | 6 | 30 | 1 |
+
+Die Ratenzeile umfasst 34 Ströme. Zwei weitere verwenden durchgehend
+`vbv_delay = 0xffff`. Der verbleibende Strom enthält nur ein Bild
+und damit kein Paar von Bildstartcodes. Der Prüfer testet dort
+trotzdem, ob die restlichen Bits
+rechtzeitig eintreffen können. Die letzte Tabellenzeile zählt eine
+Sequenz nur dann als bestanden, wenn alle zulässigen Anfangszeiten
+beide Bedingungen erfüllen. Scheitert jede Variante, können die
+Ursachen je nach Anfangszeit verschieden sein.
+
+Bei **MCP10 CCETT** (`mcp10ccett`) fehlen bei der Entnahme Bilddaten.
+Bei **NTR Skipped V3** (`ntr_skipped_v3`) übersteigt die berechnete
+Belegung die Kapazität. Eine zweite lokale Rechnung mit rationalen Zahlen
+und den vom Parser gelieferten Bildgrenzen und Headern bestätigt beide
+Befunde und die Verteilung der Prüfergebnisse. Sie prüft die Rechnung
+unabhängig, verwendet aber denselben Parser. Für die formale Einordnung
+bleiben die jeweiligen Testvorgaben und die Normfassung abzugleichen.
+
+### Berechnung und Grenzen
+
+- Die Kapazität beträgt `vbv_buffer_size × 16_384` Bit, die maximale
+  Eingangsrate `bit_rate_value × 400` Bit/s. Eine Entnahme zählt die
+  zugehörigen Header, Nutzdaten, Füllbytes und gegebenenfalls den
+  Sequenzendcode mit. Wiederholte Sequenz- oder Gruppenheader setzen den
+  Puffer nicht zurück. Der Prüfer schließt die Rechnung am Sequenzende
+  oder am Ende der Eingabedatei ab.
+- Bei `0xffff` startet die Entnahme mit vollem Puffer. Der Zufluss
+  pausiert an der Kapazitätsgrenze. Bei endlichem `vbv_delay` markiert
+  das letzte Bit jedes Bildstartcodes den Beginn der jeweiligen
+  Verzögerung. Zwischen zwei solchen Punkten ist der Zufluss linear.
+  Für das letzte Teilstück prüft das Programm, ob eine Rate **unter**
+  der Maximalrate ausreicht. Die langsamste ausreichende Rate minimiert
+  die Belegung an allen noch ausstehenden Entnahmezeitpunkten.
+- Die [Zeitrechnung](examples/mpml/vbv/timing.rs) verwendet die
+  Decodierreihenfolge und die Anzeigedauer nach C.9 bis C.12. Ohne
+  vorheriges Referenzbild oder DTS kann der erste Abstand mehrdeutig
+  sein. Bei `low_delay` und `0xffff` prüft das Modell nötige Wartezeiten
+  anhand der nächsten `temporal_reference`. Bei einem so signalisierten
+  großen Bild kann ein endlicher Verzögerungswert laut
+  [§6.3.9](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=64)
+  unzuverlässig sein. Dann bleibt das Ergebnis ohne anderweitig
+  nachweisbaren Verstoß unbestimmt.
+- Alle Vergleiche erfolgen mit ganzzahligen Produkten ohne Zwischenrundung.
+  `vbv_occupancy_peak_bits` ist die auf ganze Bit aufgerundete höchste
+  Belegung der Sequenzen mit bestandener Belegungsprüfung. Der Prüfer
+  wertet die Belegung auch bei einer zu hohen Eingangsrate weiter aus.
+
+Bei 23 der 28 Ratenüberschreitungen beträgt die größte fehlende
+Übertragungszeit beim günstigsten zulässigen Anfangsintervall weniger
+als einen 90-kHz-Takt. Bei fünf beträgt sie mindestens einen Takt.
+Für jede Folge aufeinanderfolgender Bildstartcodes vergleicht der Prüfer
+die bei maximaler Bitrate benötigte Zeit mit dem signalisierten Abstand.
+Er berücksichtigt auch Abweichungen, die sich über mehrere Bilder
+addieren. `vbv_rate_subtick` zählt die Fälle unter einem Takt.
+`vbv_rate_worst_min_ticks` nennt den höchsten dieser Mindestfehlbeträge
+über alle auswertbaren Sequenzen der Datei. Der Hinweis zur Quantisierung
+in [C.3.1](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=162)
+begründet hier keine pauschale Toleranz. Der strikte Vergleich bleibt
+auch bei kleinen Abweichungen sichtbar.
+
+Die [eigenen Grenzfälle](examples/mpml/vbv/tests.rs) prüfen unter anderem
+Bruchteile eines Bits, mehrere bereits eingetroffene Startcodes, den
+Wechsel der Verzögerungsart, den Sprung von 1023 auf 0 bei
+`temporal_reference` und die letzte Entnahme. Die
+[Integrationstests](examples/mpml.rs) prüfen
+Füllbytes, Sequenzgrenzen und den Vorrang eines Pixelvergleichsfehlers.
+In einem zusätzlichen lokalen Lauf stimmte das Gesamturteil für alle
+1.600 selbst erzeugten Ströme mit einer separaten Bruchrechnung überein.
+353 bestanden, 1.238 verletzten mindestens eine Bedingung und bei neun
+hing das Ergebnis vom Zeitintervall am Anfang ab.
 
 ## Eigene Prüfungen
 
@@ -309,7 +404,7 @@ Die Ergebnisse der ISO-Prüfströme stammen weiterhin aus M5h.
   für `f_code`, horizontale und vertikale Bewegung sowie die Anzeigereihenfolge.
   Alle sichtbaren Samples stimmten im zusätzlichen libav-Lauf exakt überein.
 - Die [Headerprüfung](examples/mpml/headers.rs) prüft ausgewählte Grenzen
-  der Signalisierung. Die tatsächliche VBV-Belegung und Dauerlast sind offen.
+  der Signalisierung. Ein Dauerlasttest steht noch aus.
   Rohe Elementarströme liefern keine Transportzeitstempel. Dafür gibt es
   separate [GStreamer-Tests](../gstreamer/tests/reference.rs).
 
@@ -387,6 +482,8 @@ meldet es nach vollständiger Decodierung Exitcode 2. Der Serienlauf
 führt dann den Pixelvergleich aus. Bei erfolgreichem Vergleich steht
 `prediction` für eine Überschreitung, `prediction_indeterminate` für
 unvollständige Zählhistorie und `profile` für eine Headerverletzung.
+`vbv` meldet eine Verletzung der Puffer- oder Ratenbedingungen,
+`vbv_indeterminate` einen nicht eindeutig entscheidbaren Fall.
 Bei mehreren Befunden gilt diese Reihenfolge. Die Einzelzähler bleiben
 sichtbar. Decodier- und Pixelfehler haben Vorrang. Die erwarteten
 Anzahlen ersetzen keinen Prüfsummenabgleich.

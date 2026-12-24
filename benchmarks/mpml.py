@@ -15,7 +15,7 @@ import zlib
 MAX_BYTES = 128 * 1024 * 1024
 DECODER = Path(__file__).resolve().parent / "target/release/examples/mpml"
 EXPECTED = {"regular": 43, "twilight_zone": 5}
-INPUT_WARNING = 2  # Completed despite a header or prediction_count warning.
+INPUT_WARNING = 2  # Completed despite a header, prediction_count or VBV warning.
 
 
 def unpack(archive, target):
@@ -52,7 +52,10 @@ def check(archive, args):
                     (line.removeprefix("input_warning=") for line in result.stdout.splitlines()
                      if line.startswith("input_warning=")), "profile",
                 )
-                if warning not in ("profile", "prediction", "prediction_indeterminate"):
+                if warning not in (
+                    "profile", "prediction", "prediction_indeterminate",
+                    "vbv", "vbv_indeterminate",
+                ):
                     raise ValueError(f"unrecognized input warning {warning!r}")
             return result.returncode, warning, info
 

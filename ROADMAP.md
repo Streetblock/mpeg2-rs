@@ -7,6 +7,7 @@ B-Bilder als Vollbilder oder Halbbildpaare und unterstützt MPEG-1 einschließli
 reiner D-Bild-Sequenzen. M5g ermöglicht den Wiedereinstieg über schrittweise
 Intra-Aktualisierung. M5h prüft die Prädiktionszähler pro Makroblock.
 M5i prüft die IDCT mit eigenen Testblöcken und einer rechnerischen Fehlergrenze.
+M5j prüft die Belegung des Videopuffers und die Eingangsrate getrennt.
 Mit dem optionalen Wiedergabemodus von M5f laufen
 alle 43 regulären Prüfströme durch. Die [Abnahme für M5](benchmarks/CONFORMANCE.md)
 bleibt offen.
@@ -352,11 +353,24 @@ gilt für beliebige 8 × 8-Blöcke mit vorzeichenbehafteten 12-Bit-Koeffizienten
 Der [Prüfbericht](benchmarks/CONFORMANCE.md#genauigkeit-der-idct) trennt
 die gemessenen Ergebnisse vom noch offenen formalen Nachweis.
 
+**M5j · Videopuffer und Eingangsrate**
+
+Der [lokale Prüfer](benchmarks/examples/mpml/vbv.rs) berechnet nach
+H.262, Anhang C, wie viele Bits vor jeder Bildentnahme im Videopuffer
+liegen. Er berücksichtigt die beiden Varianten von `vbv_delay`, die
+Reihenfolge der Referenzbilder, Halbbilder und wiederholte Felder.
+Fehlt der vorherige Anker, vergleicht er die möglichen Anfangsintervalle.
+Die [Ergebnisse](benchmarks/CONFORMANCE.md#videopuffer-und-eingangsrate)
+trennen Puffergrenzen, Bitrate und Bildvergleich. Die Prüfung läuft
+außerhalb des Decoders und des Plugins.
+
 **Abnahme für M5**
 
 1. Die IDCT-Tests mit dem vollständigen Wortlaut von ISO/IEC 23002-1,
    Anhänge A und B, abgleichen.
-2. Den Nachweis für die tatsächliche Belegung des Videopuffers (VBV) ergänzen.
+2. Die beiden VBV-Grenzverletzungen und die Ratenabweichungen anhand
+   der Testvorgaben prüfen. Fehlende Anfangszeiten nach Möglichkeit
+   mit externen Decodierzeitstempeln klären.
 3. Die anwendbaren Verfahren und Toleranzen je Testvektor abgleichen.
    Bildzahl, Reihenfolge, Y, Cb und Cr je Bild und die Zeitstempel der
    GStreamer-Ausgabe getrennt prüfen.

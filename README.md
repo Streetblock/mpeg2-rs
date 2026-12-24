@@ -427,6 +427,14 @@ I/P/B sequences, including random access to open and closed groups.
 The [interlaced tests](tests/interlaced_reference.rs) cover both field
 orders at 576i/25 and 480i/29.97, including separately coded fields.
 
+The [offline VBV check](benchmarks/CONFORMANCE.md#videopuffer-und-eingangsrate)
+reports MPEG-2 video buffer occupancy and input rate separately from
+pixel accuracy. Its synthetic tests run without external test streams.
+
+```sh
+cargo test --locked --release --manifest-path benchmarks/Cargo.toml --example mpml
+```
+
 For future stream processing, let callers limit buffering.
 Use `alloc` for components that benefit from owned storage, such as reference
 pictures. Check dimensions and sizes before allocating and reuse buffers.
