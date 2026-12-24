@@ -430,6 +430,38 @@ GStreamer-Referenzelementen. Beide gaben 750 Bilder aus, darunter
 je eine für Cb und Cr. Das PSNR über alle 466.560.000 Werte lag bei
 74,09 dB. Diese Ergebnisse gelten für die erzeugten Testströme.
 
+### M5d mit Zeilensprung
+
+Für den [Decodertest](examples/video.rs) erzeugt `interlace` aus 600
+zeitlich verschiedenen Vollbildern 300 Bilder mit oberem Halbbild zuerst.
+Der Elementarstrom mit 3.038.158 Bytes enthält 17 I-, 84 P- und 199
+B-Bilder bei 352 × 288 und 25 Hz. Der Encoder konnte Field-DCT und
+Feldprädiktion wählen. Beide Decoder lieferten alle 300 Bilder.
+
+| Decoder | Bilder/s | Größte absolute Abweichung | PSNR | Prozess-RSS, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| libav über GstHarness | 6.281 | 0 | Referenz | 58.400 |
+| mpeg2, Rust-Kern | 4.154 | 2 | 71,47 dB | 14.000 |
+
+Die Werte sind Mediane aus sieben Prozessen je Variante mit je sieben
+Zeitmessungen auf CPU 6 in wechselnder Reihenfolge. Die 45.619.200
+sichtbaren Samplewerte wurden vor jeder Messreihe verglichen. 0,46 %
+wichen von libav ab. Das Zeitfenster enthält die Umsortierung und den
+letzten Abruf der ausstehenden Referenz. Die Rust-Messung umfasst keine
+Kopie in einen GStreamer-Ausgabepuffer. Dieser Durchsatz gilt für
+zeilenversetzt aufgenommene, als Vollbild codierte Bilder. Separat
+codierte Halbbilder prüfen die [Referenztests](../tests/interlaced_reference.rs).
+
+Im selben Lauf auf dem unveränderten progressiven M5c-Strom erreichte
+M5c (`2dbf063`) 4.104 Bilder/s und M5d 4.044 Bilder/s. Die Prozessmaxima
+lagen bei 13.992 und 14.036 KiB. Der Median sank um 1,5 %. Die Einzelwerte
+schwankten auf dem Rechner zwischen rund 4.000 und 6.500 Bildern/s, auch
+mit dem unveränderten Programm. Ein stabiler Geschwindigkeitsunterschied
+lässt sich daraus nicht ableiten. Die Anzahl abweichender Samples, Maximum
+und PSNR blieben identisch. Der Decoder verarbeitet Feldvektoren in
+einer separaten Funktion. Bei unveränderter Vektorkomponente liest er
+nur das einzelne Codebit und spart den Tabellenzugriff.
+
 ### Frühere Vergleichsmessung mit Teststrom A (nur I-Bilder)
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen
@@ -523,6 +555,26 @@ for label in ip ipb; do
         "$decoder" "$work/$label.m2v" "$work/$label.yuv" 7
     done
   done
+done
+```
+
+Mit demselben Arbeitsverzeichnis den M5d-Strom erzeugen und prüfen.
+Für den direkten Vergleich die vor dem Umbau gebaute M5c-Binärdatei
+und die aktuelle Version abwechselnd auf `ipb.m2v` laufen lassen.
+
+```sh
+gst-launch-1.0 -q videotestsrc num-buffers=600 pattern=smpte horizontal-speed=3 ! \
+  video/x-raw,format=I420,width=352,height=288,framerate=50/1 ! \
+  interlace field-pattern=1:1 top-field-first=true ! \
+  video/x-raw,format=I420,width=352,height=288,interlace-mode=interleaved ! \
+  avenc_mpeg2video flags=ildct+ilme bitrate=2000000 max-bframes=2 gop-size=20 ! \
+  filesink location="$work/inter.m2v"
+gst-launch-1.0 -q filesrc location="$work/inter.m2v" ! mpegvideoparse ! \
+  avdec_mpeg2video max-threads=1 ! video/x-raw,format=I420 ! \
+  filesink location="$work/inter.yuv"
+for decoder in mpeg2 avdec; do
+  /usr/bin/time -f 'peak_rss_kib=%M cpu=%P' taskset -c 6 "$bin/examples/video" \
+    "$decoder" "$work/inter.m2v" "$work/inter.yuv" 7
 done
 ```
 

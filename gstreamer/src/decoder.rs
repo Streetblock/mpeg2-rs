@@ -9,7 +9,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 struct Session {
     // GstVideoDecoder retains its own reference to each unfinished frame.
-    // Keep only the frame number alongside the core's delayed picture.
+    // The core retains just the numbers of the delayed anchor and first field.
     decoder: DisplayDecoder<u32>,
     output: Output,
 }
@@ -17,6 +17,7 @@ struct Session {
 struct Output {
     input: VideoCodecState<'static, Readable>,
     negotiated: Option<(Sequence, VideoInfo)>,
+    next_pts: Option<gst::ClockTime>,
 }
 
 #[derive(Default)]
@@ -118,11 +119,14 @@ impl VideoDecoderImpl for VideoDec {
         self.drain().map_err(|error| {
             gst::loggable_error!(gst::CAT_RUST, "Cannot drain before format change: {error}")
         })?;
-        *self.session() = Some(Box::new(Session {
+        let mut session = self.session();
+        let next_pts = session.as_ref().and_then(|s| s.output.next_pts);
+        *session = Some(Box::new(Session {
             decoder: DisplayDecoder::new(),
             output: Output {
                 input: input.clone(),
                 negotiated: None,
+                next_pts,
             },
         }));
         Ok(())
@@ -136,12 +140,18 @@ impl VideoDecoderImpl for VideoDec {
     fn sink_event(&self, event: gst::Event) -> bool {
         match event.view() {
             gst::EventView::StreamStart(_) => self.reset(),
+            gst::EventView::Segment(_) => {
+                if let Some(session) = self.session().as_mut() {
+                    session.output.next_pts = None;
+                }
+            }
             gst::EventView::Gap(_) => {
                 if self.drain().is_err() {
                     return false;
                 }
                 if let Some(session) = self.session().as_mut() {
                     session.decoder.discard_reference();
+                    session.output.next_pts = None;
                 }
             }
             _ => {}
@@ -168,16 +178,27 @@ impl VideoDecoderImpl for VideoDec {
 }
 
 impl Session {
-    fn reset(&mut self, obj: &crate::VideoDec) {
-        if let Some(&id) = self.decoder.pending()
-            && let Some(frame) = obj.frame(id as i32)
-        {
+    fn release(obj: &crate::VideoDec, id: u32) {
+        if let Some(frame) = obj.frame(id as i32) {
             obj.release_frame(frame);
         }
+    }
+
+    fn reset(&mut self, obj: &crate::VideoDec) {
+        if let Some(&id) = self.decoder.pending() {
+            Self::release(obj, id);
+        }
+        if let Some(&id) = self.decoder.pending_field() {
+            Self::release(obj, id);
+        }
         self.decoder.reset();
+        self.output.next_pts = None;
     }
 
     fn drain(&mut self, obj: &crate::VideoDec) -> Result<FlowSuccess, FlowError> {
+        if let Some(&id) = self.decoder.pending_field() {
+            Self::release(obj, id);
+        }
         let Some((id, picture)) = self.decoder.drain() else {
             return Ok(FlowSuccess::Ok);
         };
@@ -191,6 +212,7 @@ impl Session {
         frame: VideoCodecFrame,
     ) -> Result<FlowSuccess, FlowError> {
         let id = frame.system_frame_number();
+        let first;
         let decoded = {
             let Some(input) = frame.input_buffer() else {
                 obj.release_frame(frame);
@@ -211,15 +233,19 @@ impl Session {
                     return Err(error);
                 }
                 self.decoder.discard_reference();
+                self.output.next_pts = None;
                 return obj.drop_frame(frame);
             }
             let Ok(map) = input.map_readable() else {
                 obj.release_frame(frame);
                 return Err(FlowError::Error);
             };
+            // The upstream parser may packetize one field per buffer or
+            // bundle both fields under a single system frame number.
+            first = self.decoder.pending_field().copied();
             self.decoder.push(map.as_slice(), id)
         };
-        match decoded {
+        let flow = match decoded {
             Ok(None) => {
                 // A live pipeline may query latency before the first output.
                 if let Some(seq) = self.decoder.pending_sequence() {
@@ -231,19 +257,16 @@ impl Session {
                 // A B-picture is ready immediately. When a new anchor
                 // arrives, finish the previous anchor with its own PTS.
                 let output = if ready == id {
-                    frame
+                    Some(frame)
                 } else {
-                    obj.frame(ready as i32).ok_or(FlowError::Error)?
+                    obj.frame(ready as i32)
                 };
-                let flow = self.output.send(obj, output, picture)?;
-                // A low-delay sequence can begin without a caps change.
-                // Its first picture may have released the previous sequence's
-                // final anchor. Deliver both before accepting the next input.
-                if self.decoder.pending_sequence().is_some_and(|s| s.low_delay) {
-                    self.drain(obj)
-                } else {
-                    Ok(flow)
-                }
+                output.ok_or(FlowError::Error).and_then(|mut output| {
+                    if first == Some(ready) {
+                        output.set_duration(Output::frame_period(picture.sequence));
+                    }
+                    self.output.send(obj, output, picture)
+                })
             }
             Err(DecodeError::Allocation) => {
                 obj.release_frame(frame);
@@ -255,22 +278,53 @@ impl Session {
                 Err(FlowError::Error)
             }
             Err(error) => {
+                self.output.next_pts = None;
                 if error != DecodeError::MissingReference {
                     gst::warning!(gst::CAT_RUST, obj = obj, "Dropping MPEG-2 picture: {error}");
                 }
                 obj.drop_frame(frame)
             }
+        };
+        if let Some(first) = first {
+            // A pair inherits the first field's PTS and spans two display
+            // periods. Update a delayed pair before it can be drained.
+            if self.decoder.pending() == Some(&first)
+                && let Some(seq) = self.decoder.pending_sequence()
+                && let Some(mut anchor) = obj.frame(first as i32)
+            {
+                anchor.set_duration(Output::frame_period(seq));
+            }
+            // The second field no longer owns an output. A damaged pair or
+            // new sequence can also leave the first field unclaimed.
+            for number in [first, id] {
+                if self.decoder.pending() != Some(&number)
+                    && self.decoder.pending_field() != Some(&number)
+                {
+                    Self::release(obj, number);
+                }
+            }
+        }
+        // A low-delay sequence can begin without a caps change. Its first
+        // picture may have released the previous sequence's final anchor.
+        if flow.is_ok() && self.decoder.pending_sequence().is_some_and(|s| s.low_delay) {
+            self.drain(obj)
+        } else {
+            flow
         }
     }
 }
 
 impl Output {
-    fn set_latency(obj: &crate::VideoDec, seq: Sequence) {
+    fn frame_period(seq: Sequence) -> gst::ClockTime {
         let (n, d) = seq.frame_rate;
+        gst::ClockTime::from_nseconds(1_000_000_000 * u64::from(d) / u64::from(n))
+    }
+
+    fn set_latency(obj: &crate::VideoDec, seq: Sequence) {
         let latency = if seq.low_delay {
             gst::ClockTime::ZERO
         } else {
-            gst::ClockTime::from_nseconds(1_000_000_000 * u64::from(d) / u64::from(n))
+            Self::frame_period(seq)
         };
         obj.set_latency(latency, latency);
     }
@@ -285,6 +339,25 @@ impl Output {
             obj.release_frame(frame);
             return Err(error);
         }
+        // Some parsers supply only the nominal frame period even when the
+        // bitstream signals a repeat. Keep explicit timing for ordinary frames.
+        if picture.picture.repeat_first_field || frame.duration().is_none() {
+            frame.set_duration(crate::video::picture_duration(
+                picture.sequence,
+                picture.picture,
+            ));
+        }
+        // The base class interpolates with the current duration. Advance
+        // in presentation order by the preceding duration instead, so a
+        // repeated field or rate change never shifts a missing timestamp.
+        if frame.pts().is_none() {
+            frame.set_pts(self.next_pts);
+        }
+        self.next_pts = frame
+            .pts()
+            .or(frame.dts())
+            .zip(frame.duration())
+            .and_then(|(pts, duration)| pts.checked_add(duration));
         obj.finish_frame(frame)
     }
 

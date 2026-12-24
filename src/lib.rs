@@ -7,7 +7,8 @@
 //! program selection and demultiplexing with `ts::demux::Demuxer`.
 //! [`video::Parser`] frames an elementary video stream independently of
 //! the transport and does not require an allocator.
-//! With `alloc`, `video::Decoder` reconstructs 4:2:0 I-, P- and B-frame pictures.
+//! With `alloc`, `video::Decoder` reconstructs 4:2:0 I-, P- and B-pictures,
+//! including paired fields.
 //! `video::DisplayDecoder` returns them in display order with caller tags.
 //! Use `video::IntraDecoder` for I-pictures alone.
 

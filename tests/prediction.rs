@@ -239,7 +239,7 @@ fn only_an_ordinary_b_picture_preserves_the_reference() {
 }
 
 #[test]
-fn malformed_skips_and_unsupported_field_prediction_fail_closed() {
+fn malformed_skips_and_explicit_motion_in_progressive_sequences_fail_closed() {
     let mut dec = Decoder::new();
     for bad in [
         predicted(&[COPY, "010 001 1 1"]), // skips beyond last column
@@ -254,7 +254,7 @@ fn malformed_skips_and_unsupported_field_prediction_fail_closed() {
         dec.decode(&sample()).unwrap();
         let mut field = predicted(&["1 001", motion_type, "1 1"]);
         field[P.len() + 7] &= !0x40; // explicit frame_motion_type
-        assert_eq!(dec.decode(&field).unwrap_err(), DecodeError::Unsupported);
+        assert_eq!(dec.decode(&field).unwrap_err(), DecodeError::InvalidPicture);
         assert_eq!(
             dec.decode(&predicted(&[COPY])).unwrap_err(),
             DecodeError::MissingReference

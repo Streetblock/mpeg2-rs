@@ -202,7 +202,6 @@ pub(super) fn set_field_flags(buffer: &mut gst::BufferRef, pic: mpeg2::video::Pi
 
 fn set_picture_metadata(buffer: &mut gst::BufferRef, unit: AccessUnit) {
     let pic = unit.picture;
-    let field = pic.picture_structure != 3;
     set_field_flags(buffer, pic);
     buffer.unset_flags(BufferFlags::DELTA_UNIT);
     buffer.set_flags(BufferFlags::MARKER);
@@ -210,20 +209,22 @@ fn set_picture_metadata(buffer: &mut gst::BufferRef, unit: AccessUnit) {
         buffer.set_flags(BufferFlags::DELTA_UNIT);
     }
 
-    // H.262 §6.3.10, in display periods of half a frame.
-    let periods = if field {
+    buffer.set_duration(picture_duration(unit.sequence, pic));
+}
+
+// H.262 §6.3.10, in display periods of half a frame.
+pub(super) fn picture_duration(seq: Sequence, pic: mpeg2::video::Picture) -> ClockTime {
+    let periods = if pic.picture_structure != 3 {
         1
     } else if !pic.repeat_first_field {
         2
-    } else if !unit.sequence.progressive_sequence {
+    } else if !seq.progressive_sequence {
         3
     } else if pic.top_field_first {
         6
     } else {
         4
     };
-    let (n, d) = unit.sequence.frame_rate;
-    buffer.set_duration(ClockTime::from_nseconds(
-        500_000_000 * periods * u64::from(d) / u64::from(n),
-    ));
+    let (n, d) = seq.frame_rate;
+    ClockTime::from_nseconds(500_000_000 * periods * u64::from(d) / u64::from(n))
 }

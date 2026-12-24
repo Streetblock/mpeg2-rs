@@ -159,48 +159,73 @@ pub(super) fn coded_pattern(bits: &mut Bits<'_>) -> Result<u8, DecodeError> {
     Ok(pattern)
 }
 
-// H.262 §7.6.3.1. Frame motion vectors and their predictors use half-pels.
+// H.262 §7.6.3.1. In dual prime a differential code follows each
+// component, so the horizontal and vertical VLCs can also be read apart.
+#[inline(always)]
+pub(super) fn motion_component(
+    bits: &mut Bits<'_>,
+    code: u8,
+    predictor: i32,
+) -> Result<i32, DecodeError> {
+    if !(1..=9).contains(&code) {
+        return Err(DecodeError::InvalidVlc);
+    }
+    // A one-bit code repeats the predictor without a residual (Table B.10).
+    // Avoid an 11-bit lookahead, including the short tail of a slice.
+    if bits
+        .data
+        .get(bits.pos / 8)
+        .is_some_and(|&b| b & (0x80 >> (bits.pos % 8)) != 0)
+    {
+        bits.pos += 1;
+        return Ok(predictor);
+    }
+    motion_delta(bits, code, predictor)
+}
+
+#[inline(never)]
+fn motion_delta(bits: &mut Bits<'_>, code: u8, mut predictor: i32) -> Result<i32, DecodeError> {
+    // Remaining Table B.10 entries in Table B.1 order: −1, +1, ..., +16.
+    let index = address_code(bits)?;
+    if index < 2 {
+        return Err(DecodeError::InvalidVlc);
+    }
+    let size = code - 1;
+    let residual = if size == 0 {
+        0
+    } else {
+        bits.read(size)? as i32
+    };
+    let magnitude = (((index / 2) as i32 - 1) << size) + residual + 1;
+    let delta = if index & 1 == 0 {
+        -magnitude
+    } else {
+        magnitude
+    };
+    let limit = 16 << size;
+    // Positive limit is excluded, even before predictor addition.
+    if delta >= limit {
+        return Err(DecodeError::InvalidVlc);
+    }
+    predictor += delta;
+    if predictor < -limit {
+        predictor += 2 * limit;
+    } else if predictor >= limit {
+        predictor -= 2 * limit;
+    }
+    Ok(predictor)
+}
+
+#[inline]
 pub(super) fn motion_vector(
     bits: &mut Bits<'_>,
     f_code: [u8; 2],
-    mut predictor: [i32; 2],
+    predictor: [i32; 2],
 ) -> Result<[i32; 2], DecodeError> {
-    for (component, code) in predictor.iter_mut().zip(f_code) {
-        if !(1..=9).contains(&code) {
-            return Err(DecodeError::InvalidVlc);
-        }
-        // Table B.10 in Table B.1 order is 0, -1, +1, -2, +2, ..., +16.
-        let index = address_code(bits)?;
-        match index {
-            0 => return Err(DecodeError::InvalidVlc),
-            1 => continue,
-            _ => (),
-        }
-        let size = code - 1;
-        let residual = if size == 0 {
-            0
-        } else {
-            bits.read(size)? as i32
-        };
-        let magnitude = (((index / 2) as i32 - 1) << size) + residual + 1;
-        let delta = if index & 1 == 0 {
-            -magnitude
-        } else {
-            magnitude
-        };
-        let limit = 16 << size;
-        // Positive limit is excluded, even before predictor addition.
-        if delta >= limit {
-            return Err(DecodeError::InvalidVlc);
-        }
-        *component += delta;
-        if *component < -limit {
-            *component += 2 * limit;
-        } else if *component >= limit {
-            *component -= 2 * limit;
-        }
-    }
-    Ok(predictor)
+    Ok([
+        motion_component(bits, f_code[0], predictor[0])?,
+        motion_component(bits, f_code[1], predictor[1])?,
+    ])
 }
 
 // §7.2.2.2. A non-intra block cannot start with EOB. Instead the prefix
@@ -517,6 +542,20 @@ mod tests {
         assert_eq!(seen, !1u64);
         assert_eq!(exact(0, 9, coded_pattern), Err(InvalidVlc));
         assert_eq!(exact(1, 9, coded_pattern), Err(InvalidVlc));
+    }
+
+    #[test]
+    fn zero_motion_needs_one_real_bit_at_every_alignment() {
+        for offset in 0..8 {
+            let bytes = [0x80 >> offset];
+            let mut bits = Bits {
+                data: &bytes,
+                pos: offset,
+            };
+            assert_eq!(motion_component(&mut bits, 9, -17), Ok(-17));
+            assert_eq!(bits.pos, offset + 1);
+            assert_eq!(motion_component(&mut bits, 9, -17), Err(Truncated));
+        }
     }
 
     #[test]

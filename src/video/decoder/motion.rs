@@ -1,5 +1,5 @@
-//! Frame-based prediction, H.262 §§7.6.3.7–7.6.4 and 7.6.7.1.
-use super::DecodeError;
+//! Frame and field prediction, H.262 §§7.6.3.7–7.6.4 and 7.6.7.1.
+use super::{DecodeError, vectors::Part};
 
 // The output and reference share the same macroblock grid. The reference
 // includes coded samples outside the display aperture, but never samples
@@ -33,11 +33,88 @@ pub(super) fn predict<const N: usize>(
     // Select the operation per macroblock. Only a second prediction
     // needs to read the destination samples (§7.6.7.1).
     if average {
-        render::<N, true>(output, input, stride, hx, hy);
+        render::<N, true, false>(output, input, stride, stride, hx, hy);
     } else {
-        render::<N, false>(output, input, stride, hx, hy);
+        render::<N, false, false>(output, input, stride, stride, hx, hy);
     }
     Ok(())
+}
+
+// A frame macroblock covers two interleaved fields. A field macroblock
+// covers two consecutive halves of one field (Tables 7-13 and 7-14).
+pub(super) struct FieldBlock {
+    pub(super) columns: usize,
+    pub(super) column: usize,
+    pub(super) row: usize,
+    pub(super) structure: u8,
+}
+
+impl FieldBlock {
+    pub(super) fn predict<const N: usize>(
+        &self,
+        dst: &mut [u8],
+        src: Option<&[u8]>,
+        part: &Part,
+    ) -> Result<(), DecodeError> {
+        let stride = self.columns * N;
+        let pitch = 2 * stride;
+        let x = self.column * N;
+        let lines = N / 2;
+        let (y, parity) = if self.structure == 3 {
+            (self.row * lines, usize::from(part.index))
+        } else {
+            (
+                self.row * N + usize::from(part.index) * lines,
+                usize::from(self.structure - 1),
+            )
+        };
+        // Apply chroma scaling in field coordinates before resolving half
+        // samples. Each vertical interpolation stays in the source field.
+        let [dx, dy] = if N == 8 {
+            part.vector.map(|v| v / 2)
+        } else {
+            part.vector
+        };
+        let sx = x as i32 + (dx >> 1);
+        let sy = y as i32 + (dy >> 1);
+        let hx = (dx & 1) as usize;
+        let hy = (dy & 1) as usize;
+        if sx < 0 || sy < 0 || sx as usize + N + hx > stride {
+            return Err(DecodeError::InvalidPicture);
+        }
+        let from = sy as usize * pitch + usize::from(part.source) * stride + sx as usize;
+        let end = from + (lines - 1 + hy) * pitch + N + hx;
+        let to = y * pitch + parity * stride + x;
+        if let Some(src) = src {
+            let input = src.get(from..end).ok_or(DecodeError::InvalidPicture)?;
+            let output = &mut dst[to..];
+            if part.average {
+                render::<N, true, true>(output, input, pitch, pitch, hx, hy);
+            } else {
+                render::<N, false, true>(output, input, pitch, pitch, hx, hy);
+            }
+        } else {
+            // The partner field shares this plane. Finish all reads into
+            // one half-block before writing, without aliasing or a frame copy.
+            let input = dst.get(from..end).ok_or(DecodeError::InvalidPicture)?;
+            let mut prediction = [0; 16 * 8];
+            render::<N, false, true>(&mut prediction, input, pitch, N, hx, hy);
+            for (target, row) in dst[to..]
+                .chunks_mut(pitch)
+                .zip(prediction.as_chunks::<N>().0)
+                .take(lines)
+            {
+                if part.average {
+                    for (t, &v) in target.iter_mut().zip(row) {
+                        *t = mean(*t, v);
+                    }
+                } else {
+                    target[..N].copy_from_slice(row);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[inline]
@@ -54,16 +131,18 @@ fn write<const AVERAGE: bool>(target: &mut u8, prediction: u8) {
     };
 }
 
-fn render<const N: usize, const AVERAGE: bool>(
+fn render<const N: usize, const AVERAGE: bool, const HALF: bool>(
     output: &mut [u8],
     input: &[u8],
     stride: usize,
+    pitch: usize,
     hx: usize,
     hy: usize,
 ) {
-    for line in 0..N {
+    let lines = if HALF { N / 2 } else { N };
+    for line in 0..lines {
         let start = line * stride;
-        let target = &mut output[start..start + N];
+        let target = &mut output[line * pitch..line * pitch + N];
         let a = &input[start..start + N + hx];
         match (hx, hy) {
             (0, 0) if !AVERAGE => target.copy_from_slice(a),
@@ -98,6 +177,64 @@ fn render<const N: usize, const AVERAGE: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opposite_parity_reads_match_an_independent_half_sample_filter() {
+        let reference: [u8; 32 * 64] = core::array::from_fn(|i| (i * 43 + i / 32 * 17) as u8);
+        for source in [0u8, 1] {
+            for index in [0u8, 1] {
+                for sign in [-1, 1] {
+                    let pos = usize::from(sign < 0);
+                    let block = FieldBlock {
+                        columns: 2,
+                        column: pos,
+                        row: pos,
+                        structure: 2 - source,
+                    };
+                    for average in [false, true] {
+                        let part = Part {
+                            direction: 0,
+                            source,
+                            index,
+                            vector: [sign, sign],
+                            average,
+                        };
+                        let mut expected = reference;
+                        for line in 0..8 {
+                            for x in 0..16 {
+                                let x = pos * 16 + x;
+                                let y = pos * 16 + usize::from(index) * 8 + line;
+                                let mut sum = 0u16;
+                                for dx in [0, sign] {
+                                    for dy in [0, sign] {
+                                        let sx = (x as i32 + dx) as usize;
+                                        let sy = (y as i32 + dy) as usize;
+                                        sum += u16::from(
+                                            reference[(2 * sy + usize::from(source)) * 32 + sx],
+                                        );
+                                    }
+                                }
+                                let at = (2 * y + usize::from(1 - source)) * 32 + x;
+                                let sample = (sum + 2) / 4;
+                                expected[at] = if average {
+                                    (sample + u16::from(reference[at])).div_ceil(2) as u8
+                                } else {
+                                    sample as u8
+                                };
+                            }
+                        }
+                        // Test both cross-frame reading and the bounded
+                        // scratch path for a first field in the same plane.
+                        for input in [Some(reference.as_slice()), None] {
+                            let mut result = reference;
+                            block.predict::<16>(&mut result, input, &part).unwrap();
+                            assert_eq!(result, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn bidirectional_rounding_follows_each_half_pel_interpolation() {

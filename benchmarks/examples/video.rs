@@ -1,6 +1,6 @@
 //! Native single-thread comparison. Input, AU splitting and verification are
 //! outside the timing window. All decoders receive the same access units.
-//! The mpeg2 mode includes reordering and draining for I/P/B frame pictures.
+//! The mpeg2 mode includes reordering and draining for I/P/B pictures.
 #![forbid(unsafe_code)]
 use std::{
     fs::File,
@@ -145,13 +145,19 @@ fn decode(
 fn picture_times(es: &[u8], units: &[Range<usize>]) {
     let mut times = [Vec::new(), Vec::new(), Vec::new()];
     let mut decoder = mpeg2::video::Decoder::new();
+    let mut elapsed = std::time::Duration::ZERO;
     for range in units {
         let input = &es[range.clone()];
         let start = Instant::now();
-        let frame = black_box(decoder.decode(input).unwrap());
-        let elapsed = start.elapsed();
-        times[usize::from(frame.picture.coding_type - 1)].push(elapsed);
+        let result = black_box(decoder.push(input).unwrap());
+        elapsed += start.elapsed();
+        if let Some(frame) = result {
+            // Sum both calls if the two fields arrived separately.
+            times[usize::from(frame.picture.coding_type - 1)].push(elapsed);
+            elapsed = std::time::Duration::ZERO;
+        }
     }
+    assert!(elapsed.is_zero(), "missing second field");
     for (name, mut samples) in ["I", "P", "B"].into_iter().zip(times) {
         if samples.is_empty() {
             continue;

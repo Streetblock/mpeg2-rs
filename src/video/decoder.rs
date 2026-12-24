@@ -7,7 +7,10 @@ mod display;
 pub use display::DisplayDecoder;
 mod motion;
 mod transform;
+mod vectors;
 mod vlc;
+
+use vectors::{Prediction, Predictors};
 
 /// Why the decoder could not produce a complete picture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,9 +19,11 @@ pub enum DecodeError {
     NotIntra,
     /// Inter prediction needs a complete, compatible reference frame.
     MissingReference,
-    /// Unsupported dimensions, chroma format or field prediction mode.
+    /// A valid first field was retained. Supply its partner to finish the frame.
+    NeedSecondField,
+    /// Unsupported dimensions or chroma format.
     Unsupported,
-    /// Missing sequence or malformed headers, or more than one input picture.
+    /// Missing sequence or malformed headers, or more than one input frame.
     InvalidPicture,
     /// End of a slice or matrix before all required bits were available.
     Truncated,
@@ -35,6 +40,7 @@ impl fmt::Display for DecodeError {
         f.write_str(match self {
             Self::NotIntra => "picture type is not enabled for this decoder",
             Self::MissingReference => "missing MPEG-2 reference frame",
+            Self::NeedSecondField => "waiting for the second MPEG-2 field",
             Self::Unsupported => "unsupported MPEG-2 picture format",
             Self::InvalidPicture => "invalid MPEG-2 picture or sequence",
             Self::Truncated => "truncated MPEG-2 data",
@@ -88,7 +94,9 @@ impl<'a> Plane<'a> {
 pub struct Frame<'a> {
     /// In-band format of this image.
     pub sequence: Sequence,
-    /// Picture flags including display order and field repetition.
+    /// Picture flags including display order and field repetition. A pair
+    /// reports the first field's coding parameters, with `picture_structure`
+    /// set to 3 and `top_field_first` derived from the order of the fields.
     pub picture: Picture,
     /// Full-resolution luma.
     pub y: Plane<'a>,
@@ -98,10 +106,10 @@ pub struct Frame<'a> {
     pub cr: Plane<'a>,
 }
 
-/// Reconstruct MPEG-2 4:2:0 intra frame pictures up to 720 × 576.
+/// Reconstruct MPEG-2 4:2:0 intra pictures up to 720 × 576.
 ///
-/// The decoder reuses one padded picture buffer. Pass one complete coded
-/// picture per call, including its leading headers. Feed P and B pictures
+/// The decoder reuses one padded picture buffer. Pass a coded picture or
+/// a field pair with its leading headers on each call. Feed P and B pictures
 /// too, so any sequence and matrix updates take effect. After a seek call
 /// [`Self::reset`] and resume with an in-band sequence header.
 ///
@@ -134,21 +142,28 @@ impl IntraDecoder {
         self.0.reset();
     }
 
-    /// Decode exactly one framed I-picture. P and B pictures still update
-    /// sequence state but return [`DecodeError::NotIntra`].
+    /// Reconstruct one I-picture. Returns [`DecodeError::NeedSecondField`]
+    /// after a first I-field. Use [`Self::push`] to handle field pairs.
     pub fn decode(&mut self, data: &[u8]) -> Result<Frame<'_>, DecodeError> {
+        self.push(data)?.ok_or(DecodeError::NeedSecondField)
+    }
+
+    /// Feed one picture or one field pair. Separate I-fields yield one
+    /// frame on the second call. P and B pictures update headers but return
+    /// [`DecodeError::NotIntra`]. Use [`Decoder`] for I/P pairs.
+    pub fn push(&mut self, data: &[u8]) -> Result<Option<Frame<'_>>, DecodeError> {
         let info = self.0.reconstruct(data, true)?;
-        Ok(info.frame(&self.0.latest))
+        Ok(info.map(|info| info.frame(&self.0.latest)))
     }
 }
 
-/// Decode MPEG-2 4:2:0 I-, P- and B-frame pictures up to 720 × 576.
+/// Decode MPEG-2 4:2:0 I-, P- and B-pictures up to 720 × 576.
 ///
 /// Supply complete access units in coded order, starting with a sequence
 /// header. Output borrows the current picture in **coded order**. For
 /// playback use [`DisplayDecoder`] instead. Two reference buffers rotate on
 /// successful I/P pictures. B-pictures use a separate buffer on demand.
-/// Field pictures, field prediction and dual prime are unsupported.
+/// Paired fields share a buffer and are returned as one interleaved frame.
 ///
 /// ```
 /// use mpeg2::video::{DecodeError, Decoder, Parser, Step};
@@ -161,8 +176,9 @@ impl IntraDecoder {
 ///         return Err(DecodeError::InvalidPicture);
 ///     };
 ///     let (coded, tail) = rest.split_at(unit.size);
-///     let frame = decoder.decode(coded)?;
-///     assert_eq!(frame.y.height(), frame.y.rows().count());
+///     if let Some(frame) = decoder.push(coded)? {
+///         assert_eq!(frame.y.height(), frame.y.rows().count());
+///     }
 ///     rest = tail;
 /// }
 /// # Ok(())
@@ -177,6 +193,15 @@ pub struct Decoder {
     b_pixels: Vec<u8>,
     reference: Option<Sequence>,
     have_previous: bool,
+    first_field: Option<FirstField>,
+}
+
+// An incomplete anchor occupies the older buffer. Carry the original
+// reference eligibility across both calls, including a GOP cut on field 1.
+struct FirstField {
+    picture: Picture,
+    have_latest: bool,
+    allow_previous: bool,
 }
 
 impl Decoder {
@@ -198,36 +223,76 @@ impl Decoder {
     pub fn discard_reference(&mut self) {
         self.reference = None;
         self.have_previous = false;
+        self.first_field = None;
     }
 
-    /// Decode one complete access unit. A damaged reference picture never
-    /// becomes available to subsequent predictions. A malformed header
-    /// requires a new sequence header. No partial image is returned.
+    /// Decode one picture. A first field is retained and reported as
+    /// [`DecodeError::NeedSecondField`]. Prefer [`Self::push`] for streams
+    /// that can contain field pictures.
     pub fn decode(&mut self, data: &[u8]) -> Result<Frame<'_>, DecodeError> {
-        let info = self.reconstruct(data, false)?;
-        let pixels = if info.picture.coding_type == 3 {
-            &self.b_pixels
-        } else {
-            &self.latest
-        };
-        Ok(info.frame(pixels))
+        self.push(data)?.ok_or(DecodeError::NeedSecondField)
     }
 
-    fn reconstruct(&mut self, data: &[u8], intra_only: bool) -> Result<PictureInfo, DecodeError> {
-        let unit = match self.parser.parse(data, true) {
-            Step::Picture(u) if u.size == data.len() => u,
-            _ => {
-                self.reset();
-                return Err(DecodeError::InvalidPicture);
-            }
+    /// Supply one frame or one or two fields in coded order. A single
+    /// first field returns `Ok(None)`. Its partner completes the frame.
+    /// A damaged reference never feeds subsequent predictions. A malformed
+    /// header requires a new sequence header. No partial image is returned.
+    pub fn push(&mut self, data: &[u8]) -> Result<Option<Frame<'_>>, DecodeError> {
+        let info = self.reconstruct(data, false)?;
+        Ok(info.map(|info| {
+            let pixels = if info.picture.coding_type == 3 {
+                &self.b_pixels
+            } else {
+                &self.latest
+            };
+            info.frame(pixels)
+        }))
+    }
+
+    fn reconstruct(
+        &mut self,
+        data: &[u8],
+        intra_only: bool,
+    ) -> Result<Option<PictureInfo>, DecodeError> {
+        let Step::Picture(unit) = self.parser.parse(data, true) else {
+            self.reset();
+            return Err(DecodeError::InvalidPicture);
         };
+        let (coded, tail) = data.split_at(unit.size);
+        if tail.is_empty() {
+            return self.reconstruct_unit(unit, coded, intra_only);
+        }
+        // Some demultiplexers deliver the two fields in one buffer. Check
+        // both boundaries before decoding. The second field must start
+        // directly with its picture header, without a new sequence or GOP.
+        if unit.picture.picture_structure != 3
+            && (self.first_field.is_none() || unit.picture_offset != 0)
+            && !coded.ends_with(&[0, 0, 1, 0xb7])
+            && tail.starts_with(&[0, 0, 1, 0])
+            && let Step::Picture(second) = self.parser.parse(tail, true)
+            && second.size == tail.len()
+            && second.picture.picture_structure != 3
+        {
+            self.reconstruct_unit(unit, coded, intra_only)?;
+            return self.reconstruct_unit(second, tail, intra_only);
+        }
+        self.reset();
+        Err(DecodeError::InvalidPicture)
+    }
+
+    fn reconstruct_unit(
+        &mut self,
+        unit: AccessUnit,
+        data: &[u8],
+        intra_only: bool,
+    ) -> Result<Option<PictureInfo>, DecodeError> {
         let seq = unit.sequence;
         let pic = unit.picture;
         if seq.width > 720
             || seq.height > 576
             || seq.chroma_format != 1
-            || seq.width % 2 != 0
-            || seq.height % 2 != 0
+            || !seq.width.is_multiple_of(2)
+            || !seq.height.is_multiple_of(2)
         {
             self.reset();
             return Err(DecodeError::Unsupported);
@@ -243,31 +308,61 @@ impl Decoder {
             }
             sections.next();
         }
-        // A group must start with an I-frame. Even without a group a
-        // sequence header cannot introduce a B-frame (§§6.1.1.6–7).
         let is_b = pic.coding_type == 3;
-        if (unit.gop.is_some() && pic.coding_type != 1)
-            || (is_b && data.starts_with(&[0, 0, 1, 0xb3]))
-        {
-            self.discard_reference();
-            return Err(DecodeError::InvalidPicture);
-        }
+        let field = pic.picture_structure != 3;
         let ended = data.ends_with(&[0, 0, 1, 0xb7]);
-        let have_latest = self.reference == Some(seq);
+        let header = data.starts_with(&[0, 0, 1, 0xb3]);
+        let mut first = self.first_field.take();
+        // An independent entry point can recover from a missing partner.
+        // Never join fields across a group or sequence boundary (§6.1.1).
+        if header || unit.gop.is_some() {
+            if first.is_some() && pic.coding_type != 1 {
+                self.discard_reference();
+                return Err(DecodeError::InvalidPicture);
+            }
+            first = None;
+        }
+        let have_latest = first
+            .as_ref()
+            .map_or_else(|| self.reference == Some(seq), |f| f.have_latest);
+        let allow_previous = first.as_ref().map_or_else(
+            || have_latest && !unit.gop.is_some_and(|g| g.closed || g.broken_link),
+            |f| f.allow_previous,
+        );
         let have_previous = have_latest && self.have_previous;
-        // A failed reference cannot feed later predictions. A failed
-        // B-picture, however, cannot poison the two completed references.
+        // Only completed anchors can become references. A bad B-picture
+        // does not invalidate either reference, except at a sequence end.
         if !is_b || ended {
             self.discard_reference();
+        }
+        if (unit.gop.is_some() && pic.coding_type != 1) || (is_b && header) {
+            self.discard_reference();
+            return Err(DecodeError::InvalidPicture);
         }
         if intra_only && pic.coding_type != 1 {
             return Err(DecodeError::NotIntra);
         }
-        if pic.picture_structure != 3 {
-            return Err(DecodeError::Unsupported);
-        }
-        if is_b && seq.low_delay {
+        if (is_b && seq.low_delay)
+            || (field && (pic.frame_pred_frame_dct || pic.top_field_first))
+            || pic.chroma_420_type != pic.progressive_frame
+            || (seq.progressive_sequence
+                && (!pic.frame_pred_frame_dct || (pic.top_field_first && !pic.repeat_first_field)))
+            || (field && first.is_none() && ended)
+        {
             return Err(DecodeError::InvalidPicture);
+        }
+        // §§6.3.9–10. Low-delay big pictures can advance the temporal
+        // reference within a pair. Only I/P permits different coding types.
+        if let Some(f) = &first {
+            let prior = f.picture;
+            if !field
+                || prior.picture_structure == pic.picture_structure
+                || (!seq.low_delay && prior.temporal_reference != pic.temporal_reference)
+                || (prior.coding_type != pic.coding_type
+                    && (prior.coding_type, pic.coding_type) != (1, 2))
+            {
+                return Err(DecodeError::InvalidPicture);
+            }
         }
         let columns = usize::from(seq.width).div_ceil(16);
         let height = usize::from(seq.height);
@@ -297,7 +392,12 @@ impl Decoder {
             (
                 &mut self.previous,
                 [
-                    (pic.coding_type == 2 && have_latest).then(|| planes(&self.latest)),
+                    // In an I/P pair only the first field of this same
+                    // frame may be referenced, including in an open GOP.
+                    (pic.coding_type == 2
+                        && have_latest
+                        && !first.as_ref().is_some_and(|f| f.picture.coding_type == 1))
+                    .then(|| planes(&self.latest)),
                     None,
                 ],
             )
@@ -312,6 +412,9 @@ impl Decoder {
         let mut surface = Surface {
             planes: [y, cb, cr],
             references,
+            // A second P-field reads the opposite parity directly from
+            // the completed first field. B-fields always use the anchors.
+            use_first: first.is_some() && pic.coding_type == 2,
             matrices: &self.matrices,
             columns,
             next: 0,
@@ -323,8 +426,16 @@ impl Decoder {
                 _ => return Err(DecodeError::InvalidPicture),
             }
         }
-        if surface.next != columns * rows {
+        if surface.next != columns * if field { rows / 2 } else { rows } {
             return Err(DecodeError::Coverage);
+        }
+        if field && first.is_none() {
+            self.first_field = Some(FirstField {
+                picture: pic,
+                have_latest,
+                allow_previous,
+            });
+            return Ok(None);
         }
         if !intra_only && !is_b {
             core::mem::swap(&mut self.latest, &mut self.previous);
@@ -333,15 +444,14 @@ impl Decoder {
                 // preceding group's final reference. A cut or closed group
                 // forbids using it, but backward-only prediction is valid
                 // from the new I-picture (§6.3.8).
-                self.have_previous =
-                    have_latest && !unit.gop.is_some_and(|g| g.closed || g.broken_link);
+                self.have_previous = allow_previous;
                 self.reference = Some(seq);
             }
         }
-        Ok(PictureInfo {
+        Ok(Some(PictureInfo {
             sequence: seq,
-            picture: pic,
-        })
+            picture: first.map_or(pic, |f| f.picture),
+        }))
     }
 }
 
@@ -370,9 +480,14 @@ impl PictureInfo {
             width: width / 2,
             height: height / 2,
         };
+        let mut picture = self.picture;
+        if picture.picture_structure != 3 {
+            picture.top_field_first = picture.picture_structure == 1;
+            picture.picture_structure = 3;
+        }
         Frame {
             sequence: self.sequence,
-            picture: self.picture,
+            picture,
             y: Plane {
                 data: y,
                 stride,
@@ -448,6 +563,7 @@ impl Matrices {
 struct Surface<'a> {
     planes: [&'a mut [u8]; 3],
     references: [Option<[&'a [u8]; 3]>; 2],
+    use_first: bool,
     matrices: &'a Matrices,
     columns: usize,
     next: usize,
@@ -455,6 +571,45 @@ struct Surface<'a> {
 
 impl Surface<'_> {
     fn predict(
+        &mut self,
+        column: usize,
+        row: usize,
+        structure: u8,
+        prediction: &Prediction,
+    ) -> Result<(), DecodeError> {
+        match prediction {
+            Prediction::Intra => Err(DecodeError::InvalidPicture),
+            Prediction::Frame {
+                vectors,
+                directions,
+            } => self.predict_frame(column, row, *vectors, *directions),
+            Prediction::Fields { parts, len } => {
+                let block = motion::FieldBlock {
+                    columns: self.columns,
+                    column,
+                    row,
+                    structure,
+                };
+                for part in &parts[..*len] {
+                    let source = if self.use_first && part.source != structure - 1 {
+                        None
+                    } else {
+                        Some(
+                            self.references[usize::from(part.direction)]
+                                .ok_or(DecodeError::MissingReference)?,
+                        )
+                    };
+                    block.predict::<16>(self.planes[0], source.map(|p| p[0]), part)?;
+                    for i in 1..=2 {
+                        block.predict::<8>(self.planes[i], source.map(|p| p[i]), part)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn predict_frame(
         &mut self,
         column: usize,
         row: usize,
@@ -501,7 +656,7 @@ impl Surface<'_> {
         let mut scale = transform::quantiser_scale(header.quantiser_scale_code, pic.q_scale_type);
         let initial_dc = [128i32 << pic.intra_dc_precision; 3];
         let mut dc = initial_dc;
-        let mut vectors = [[0; 2]; 2];
+        let mut predictors = Predictors::default();
         let mut column = vlc::address(&mut bits)? - 1;
         // The first increment locates this slice, never a run of skipped
         // macroblocks. Slices must exactly cover each row (§6.1.2).
@@ -513,15 +668,22 @@ impl Surface<'_> {
             if header.intra_slice && !modes.intra {
                 return Err(DecodeError::InvalidPicture);
             }
-            if (modes.forward || modes.backward) && !pic.frame_pred_frame_dct {
-                match bits.read(2)? {
-                    2 => {} // frame_motion_type = frame-based
-                    0 => return Err(DecodeError::InvalidPicture),
-                    _ => return Err(DecodeError::Unsupported),
+            // Tables 6-17 and 6-18. Only frame pictures carry dct_type.
+            let motion_type = if !modes.forward && !modes.backward {
+                0
+            } else if pic.frame_pred_frame_dct {
+                2
+            } else {
+                let kind = bits.read(2)? as u8;
+                if kind == 0 || (kind == 3 && !is_p) {
+                    return Err(DecodeError::InvalidPicture);
                 }
-            }
-            let field_dct =
-                !pic.frame_pred_frame_dct && (modes.intra || modes.pattern) && bits.read(1)? != 0;
+                kind
+            };
+            let field_dct = pic.picture_structure == 3
+                && !pic.frame_pred_frame_dct
+                && (modes.intra || modes.pattern)
+                && bits.read(1)? != 0;
             if modes.quant {
                 let q = bits.read(5)? as u8;
                 if q == 0 {
@@ -529,28 +691,12 @@ impl Surface<'_> {
                 }
                 scale = transform::quantiser_scale(q, pic.q_scale_type);
             }
-            let conceal = modes.intra && pic.concealment_motion_vectors;
-            // §7.6.3.4. Unused directions in a B macroblock keep their
-            // predictors. Intra without concealment resets both. P without
-            // forward motion implies a zero vector.
-            if (modes.intra && !conceal) || (is_p && !modes.forward && !modes.intra) {
-                vectors = [[0; 2]; 2];
-            }
-            if modes.forward || conceal {
-                vectors[0] = vlc::motion_vector(&mut bits, pic.f_code[0], vectors[0])?;
-            }
-            if modes.backward {
-                vectors[1] = vlc::motion_vector(&mut bits, pic.f_code[1], vectors[1])?;
-            }
-            if conceal && bits.read(1)? != 1 {
-                return Err(DecodeError::InvalidPicture);
-            }
-            let directions = [is_p || modes.forward, modes.backward];
+            let prediction = predictors.read(&mut bits, pic, modes, motion_type)?;
             let pattern = if modes.intra {
                 0x3f
             } else {
                 dc = initial_dc;
-                self.predict(column, row, vectors, directions)?;
+                self.predict(column, row, pic.picture_structure, &prediction)?;
                 if modes.pattern {
                     vlc::coded_pattern(&mut bits)?
                 } else {
@@ -584,15 +730,10 @@ impl Surface<'_> {
                 {
                     return Err(DecodeError::Coverage);
                 }
-                // §§7.6.6.2 and 7.6.6.4. Skipped P macroblocks use zero
-                // motion. In B-pictures repeat the previous directions
-                // and predictors. Neither carries residual data.
-                if is_p {
-                    vectors = [[0; 2]; 2];
-                }
+                let skip = predictors.skipped(pic, prediction)?;
                 dc = initial_dc;
                 for _ in 0..skipped {
-                    self.predict(column, row, vectors, directions)?;
+                    self.predict(column, row, pic.picture_structure, &skip)?;
                     self.next += 1;
                     column += 1;
                 }
@@ -623,7 +764,16 @@ impl Surface<'_> {
                 (true, false) => (8 * (index / 2), 1),
                 (false, _) => (0, 1),
             };
-            let plane = &mut self.planes[component][(row * span + dy) * stride + x..];
+            // In field pictures every plane occupies alternating lines.
+            let (y, step) = if mode.pic.picture_structure == 3 {
+                (row * span + dy, step)
+            } else {
+                (
+                    2 * (row * span + dy) + usize::from(mode.pic.picture_structure - 1),
+                    2,
+                )
+            };
+            let plane = &mut self.planes[component][y * stride + x..];
             let mut block = [0i32; 64];
             mode.coefficients(bits, luma, &mut dc[component], &mut block)?;
             let pitch = stride * step;

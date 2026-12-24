@@ -3,8 +3,9 @@
 **Stand 24. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
 Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
 codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I-, P- und
-B-Bilder. Als Nächstes folgen Halbbilder und Feldprädiktion. Die Bildrekonstruktion
-nutzen wir später auch im Encoder. Der TS-Muxer kann parallel entstehen.
+B-Bilder als Vollbilder oder Halbbildpaare. Für M5 steht die
+Konformitätsprüfung aus. Der Bitwriter für M6 erzeugt bereits die Header
+unserer Testströme. Der TS-Muxer kann parallel entstehen.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
 (MP@ML) über MPEG-2 Transport Stream**. Es umfasst progressives und
@@ -22,8 +23,8 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M3 · umgesetzt | Erstes GStreamer-Plugin mit eigenem TS-Demuxer | M2 |
 | M3.1 · umgesetzt | TS-Paketfolgen gemeinsam verarbeiten und den Durchsatz des Demuxers messen | M3 |
 | M4 · umgesetzt | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
-| M5 · in Arbeit | Video decodieren und in GStreamer anzeigen | M4 |
-| M6 | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
+| M5 · Abnahme offen | Video decodieren und in GStreamer anzeigen | M4 |
+| M6 · vorbereitet | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
 | M7 | Video- und Audiospuren in TS verpacken | M2 und M3, parallel zu M4–M6 |
 | M8 | Durchgängige Aufnahme und Wiedergabe für MP@ML freigeben | M3–M7 |
 
@@ -188,7 +189,7 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5a · umgesetzt | I-Bilder, variable Codelängen, DC-Prädiktion, Koeffizienten, Scanreihenfolge, inverse Quantisierung, Mismatch Control und IDCT | Bekannte Blöcke und Intra-Sequenzen gegen Sollwerte prüfen |
 | 5b · umgesetzt | P-Bilder, Bewegungsvektoren, Halbpixelinterpolation, übersprungene Makroblöcke und Referenzbilder | Bewegte Motive und Bildränder ohne zunehmende Abweichungen rekonstruieren |
 | 5c · umgesetzt | B-Bilder, bidirektionale Prädiktion, offene und geschlossene GOPs, verzögerte Ausgabe | Bildzahl, Präsentationsreihenfolge und letzte gepufferte Referenz nach Streamende prüfen |
-| 5d · als Nächstes | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
+| 5d · umgesetzt | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
 
 **M5a · I-Bilder**
 
@@ -198,7 +199,7 @@ Y, Cb und Cr. Die [VLCs](src/video/decoder/vlc.rs) und die
 [Blockrekonstruktion](src/video/decoder/transform.rs) folgen H.262, Kapitel 6
 und 7 und den Anhängen A und B. Unterstützt sind nicht skalierbare
 4:2:0-Vollbilder mit geraden Abmessungen bis 720 × 576, einschließlich
-Field-DCT innerhalb eines Vollbilds. Einzelne Halbbilder folgen mit M5d.
+Field-DCT innerhalb eines Vollbilds.
 
 [`rsmpeg2videodec`](gstreamer/src/decoder.rs) gibt I420 über
 [`GstVideoDecoder`](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
@@ -219,7 +220,7 @@ Für P-Bilder unterstützt der Decoder Vollbildprädiktion, übersprungene
 Makroblöcke mit Nullvektor und vorzeichenbehaftete Restwerte.
 [Tests](tests/prediction.rs) prüfen unter anderem Prädiktoren an
 Slice-Grenzen, Quantisierungsmatrizen, Bildränder und die Erholung nach
-Referenzverlust. Feldprädiktion und Dual Prime bleiben für M5d offen.
+Referenzverlust.
 
 Der [direkte Vergleich](tests/prediction_reference.rs) mit libav prüft
 zwei generierte Sequenzen mit zusammen 6 I- und 114 P-Bildern. Die
@@ -262,7 +263,34 @@ Flush. Der [Pipeline-Test](gstreamer/tests/reference.rs) erzeugt getrennte
 DTS und PTS und vergleicht zwei TS-Sequenzen mit je 25 Bildern gegen
 `tsdemux`, `mpegvideoparse` und libav. Alle 50 PTS stimmten überein.
 Der [Messbericht](benchmarks/README.md#videodecoder) ergänzt den Vergleich
-mit 750 Bildern bei 720 × 576. Halbbilder und Feldprädiktion bleiben offen.
+mit 750 Bildern bei 720 × 576.
+
+**M5d · Halbbilder und Feldprädiktion**
+
+Der Decoder setzt I/I-, I/P-, P/P- und B/B-Paare in beiden Reihenfolgen
+zusammen. Die [Vektordecodierung](src/video/decoder/vectors.rs) und die
+[Bewegungskompensation](src/video/decoder/motion.rs) behandeln Feldprädiktion,
+16×8 und Dual Prime nach H.262, Abschnitte 7.6.3 bis 7.6.7. Bei der Prädiktion
+aus dem ersten Halbbild derselben Referenz reichen 128 Byte temporärer
+Speicher für einen halben Makroblock. Die Zahl der Bildpuffer bleibt gleich.
+Unvollständige Paare werden bei Verlust, Flush und Streamende verworfen.
+
+Die [Kerntests](tests/interlaced.rs) prüfen alle Paararten, Zeilenlage
+in Y, Cb und Cr, fehlerhafte Felder und Neustart. Der
+[libav-Vergleich](tests/interlaced_reference.rs) umfasst 72 zeilenversetzt
+aufgenommene Vollbilder sowie acht Bilder aus separat codierten Halbbildern
+bei 576i/25 und 480i/29,97, jeweils mit beiden Feldreihenfolgen. Für die
+getrennten Felder kombinieren wir Intra-Slices halber Bildhöhe mit eigenen
+Headern und Prädiktionsdaten. Bei sechs weiteren Bildern mit 16×8 und
+Dual Prime stimmte jeder sichtbare Abtastwert überein.
+
+Die [GStreamer-Tests](gstreamer/tests/decoder.rs) prüfen einzelne und
+gebündelte Halbbilder, Feldreihenfolge, Wiederholungsdauer und Zeitstempel.
+Bei einem ergänzenden Pipeline-Vergleich über 174 Bilder lieferten
+`mpegvideoparse` und `rsmpeg2videoparse` vor unserem Decoder bytegleiche
+Ausgaben. Ein Wechsel zwischen 576i und 480i mit 72 Bildern prüfte zusätzlich
+die Zeitachse bei geänderter Bildrate. Die [Messungen](benchmarks/README.md#videodecoder)
+halten Durchsatz, Speicher und Abweichungen zur Referenz fest.
 
 **Abnahme für M5**
 
@@ -274,8 +302,16 @@ MPEG-1-Decodierkompatibilität einschließlich reiner D-Bild-Sequenzen prüfen.
 
 ### M6 · Encoder
 
-1. **Intra.** Bitwriter, Vorwärts-DCT, Quantisierung und Entropiecodierung
-   für I-Bilder implementieren. Einen einfachen Elementarstrom über
+Der [interne Bitwriter](src/video/encoder.rs) schreibt bereits Bits,
+Startcodes, Sequenz-, Bild- und Slice-Header in einen vom Aufrufer
+bereitgestellten Puffer. Er braucht weder Heap noch `std`. Derzeit bindet
+ihn nur der [Referenztest](tests/interlaced_reference.rs) ein. Er prüft
+feste Sollbytes, Ausrichtung, Platzmangel und die unabhängige Decodierung
+durch libav. Die vorgegebenen Makroblöcke und VLCs bleiben Testdaten.
+
+1. **Intra.** Den Bitwriter in den Encoder einbinden. Vorwärts-DCT,
+   Quantisierung und Entropiecodierung für I-Bilder implementieren.
+   Einen einfachen Elementarstrom über
    [`GstVideoEncoder`](https://gstreamer.freedesktop.org/documentation/video/gstvideoencoder.html)
    ausgeben und durch einen unabhängigen Decoder abspielen.
 2. **Bewegung.** Zuerst P-Bilder mit begrenzter Bewegungssuche, danach

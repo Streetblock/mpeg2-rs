@@ -1,7 +1,7 @@
 //! Hand-built H.262 single-macroblock pictures, independent of an encoder.
 use gst::{Buffer, BufferFlags, ClockTime, Fraction, event};
 use gst_check::Harness;
-use gst_video::prelude::*;
+use gst_video::{VideoBufferFlags as Flags, prelude::*};
 use std::sync::Once;
 
 const PICTURE: &[u8] = &[
@@ -54,12 +54,16 @@ fn instance(h: &Harness) -> gst_video::VideoDecoder {
     h.element().unwrap().downcast().unwrap()
 }
 
-fn decoder() -> Harness {
+fn init() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         gst::init().unwrap();
         gstmpeg2rs::plugin_register_static().unwrap();
     });
+}
+
+fn decoder() -> Harness {
+    init();
     let mut h = Harness::new("rsmpeg2videodec");
     h.set_src_caps_str("video/mpeg,mpegversion=2,systemstream=false,parsed=true,colorimetry=bt709");
     h
@@ -70,11 +74,15 @@ fn push(h: &mut Harness, input: &[u8], ms: u64) {
 }
 
 fn push_with_flags(h: &mut Harness, input: &[u8], ms: u64, flags: BufferFlags) {
+    push_timed(h, input, ms, 40, flags);
+}
+
+fn push_timed(h: &mut Harness, input: &[u8], ms: u64, duration: u64, flags: BufferFlags) {
     let mut buf = Buffer::from_mut_slice(input.to_vec());
     let data = buf.get_mut().unwrap();
     data.set_flags(flags);
     data.set_pts(ClockTime::from_mseconds(ms));
-    data.set_duration(ClockTime::from_mseconds(40));
+    data.set_duration(ClockTime::from_mseconds(duration));
     h.push(buf).unwrap();
 }
 
@@ -358,4 +366,260 @@ fn caps_change_drains_old_image_before_new_output_negotiation() {
     // GstVideoInfo pads the width to 12 and each chroma stride to 8.
     assert_eq!(pull(&mut h, 40).size(), 12 * 10 + 2 * 8 * 5);
     assert!(h.try_pull().is_none());
+}
+
+// H.262 §6.3.10. One field has one macroblock, making a 16 × 32 pair.
+// The top and bottom luma DC differences have opposite signs.
+fn field(top: bool) -> Vec<u8> {
+    let mut pic = PICTURE.to_vec();
+    pic[14] = if top { 0xf1 } else { 0xf2 };
+    pic[15..17].fill(0);
+    if !top {
+        pic[22] ^= 0x20;
+    }
+    pic
+}
+
+fn start_fields(top: bool, low_delay: bool) -> Vec<u8> {
+    let mut seq = intra(16);
+    seq.truncate(22);
+    seq[6] = 32;
+    seq[17] = 0x82; // progressive_sequence = 0
+    if low_delay {
+        seq[21] |= 0x80;
+    }
+    seq.extend(field(top));
+    seq
+}
+
+fn check_pair(h: &mut Harness, ms: u64, top_first: bool) {
+    let out = pull(h, ms);
+    let flags = out.video_flags();
+    assert!(flags.contains(Flags::INTERLACED));
+    assert_eq!(flags.contains(Flags::TFF), top_first);
+    assert!(!flags.intersects(Flags::ONEFIELD | Flags::RFF));
+    let samples = out.map_readable().unwrap();
+    assert_eq!(samples.size(), 16 * 32 * 3 / 2);
+    for (row, pixels) in samples[..16 * 32].as_chunks::<16>().0.iter().enumerate() {
+        assert_eq!(*pixels, [if row % 2 == 0 { 129 } else { 127 }; 16]);
+    }
+}
+
+#[test]
+fn field_pairs_keep_first_pts_and_release_both_input_frames() {
+    for top in [true, false] {
+        for low_delay in [true, false] {
+            let mut h = decoder();
+            let dec = instance(&h);
+            push_timed(
+                &mut h,
+                &start_fields(top, low_delay),
+                100,
+                20,
+                BufferFlags::empty(),
+            );
+            assert!(h.try_pull().is_none());
+            assert_eq!(dec.frames().len(), 1);
+            push_timed(&mut h, &field(!top), 120, 20, BufferFlags::empty());
+            if !low_delay {
+                assert!(h.try_pull().is_none());
+                assert_eq!(dec.frames().len(), 1);
+                assert!(h.push_event(event::Eos::new()));
+            }
+            check_pair(&mut h, 100, top);
+            assert!(dec.frames().is_empty());
+            assert!(h.try_pull().is_none());
+        }
+    }
+}
+
+#[test]
+fn paired_b_picture_keeps_the_delayed_anchor_and_its_own_timing() {
+    let mut h = decoder();
+    let dec = instance(&h);
+    for (pts, top) in [(0, true), (20, false), (80, false), (100, true)] {
+        let mut unit = if pts == 0 {
+            start_fields(top, false)
+        } else {
+            field(top)
+        };
+        if pts >= 80 {
+            unit[5] |= 0x80; // temporal_reference 2
+        }
+        push_timed(&mut h, &unit, pts, 20, BufferFlags::empty());
+        if pts == 80 {
+            assert_eq!(dec.frames().len(), 2);
+            assert!(h.try_pull().is_none());
+        }
+    }
+    check_pair(&mut h, 0, true);
+    for (pts, structure) in [(40, 1), (60, 2)] {
+        let mut unit = BIDIRECTIONAL[..18].to_vec();
+        unit[15] = 0x10 | structure;
+        unit[16..18].fill(0);
+        // Intra macroblock (00011 in Table B.4), same DC values as PICTURE.
+        unit.extend([0, 0, 1, 1, 0x12, 0x33, 0x4a, 0x52, 0xaa, 0x20]);
+        push_timed(&mut h, &unit, pts, 20, BufferFlags::DELTA_UNIT);
+    }
+    let b = pull(&mut h, 40);
+    assert!(b.video_flags().contains(Flags::INTERLACED | Flags::TFF));
+    assert_eq!(dec.frames().len(), 1);
+    assert!(h.push_event(event::Eos::new()));
+    check_pair(&mut h, 80, false);
+    assert!(dec.frames().is_empty());
+}
+
+#[test]
+fn partial_field_is_released_on_loss_drain_flush_and_sequence_change() {
+    for case in ["flush", "truncated", "gap", "end", "switch", "discont"] {
+        let mut h = decoder();
+        let dec = instance(&h);
+        push(&mut h, &start_fields(false, false), 0);
+        assert_eq!(dec.frames().len(), 1);
+        match case {
+            "flush" => {
+                assert!(h.push_event(event::FlushStart::new()));
+                assert!(h.push_event(event::FlushStop::new(true)));
+                assert!(h.push_event(event::Segment::new(
+                    &gst::FormattedSegment::<ClockTime>::new()
+                )));
+            }
+            "truncated" => push(&mut h, &field(true)[..23], 20),
+            "gap" => push_with_flags(&mut h, &field(true), 20, BufferFlags::GAP),
+            "end" => assert!(h.push_event(event::Eos::new())),
+            "switch" => {
+                push(&mut h, &low_delay(16), 40);
+                assert_eq!(pull(&mut h, 40).size(), 16 * 16 * 3 / 2);
+            }
+            "discont" => push_with_flags(&mut h, &field(true), 20, BufferFlags::DISCONT),
+            _ => unreachable!(),
+        }
+        assert!(dec.frames().is_empty(), "{case}");
+        assert!(h.try_pull().is_none(), "{case}");
+    }
+}
+
+#[test]
+fn one_buffer_can_hold_a_field_pair_but_never_two_frames() {
+    for top in [true, false] {
+        let mut h = decoder();
+        let dec = instance(&h);
+        let mut pair = Buffer::from_mut_slice([start_fields(top, false), field(!top)].concat());
+        pair.get_mut()
+            .unwrap()
+            .set_pts(ClockTime::from_mseconds(100));
+        h.push(pair).unwrap(); // no explicit duration
+        assert_eq!(dec.frames().len(), 1);
+        for bad in [
+            [field(top), field(top)].concat(),
+            [intra(16), PICTURE.to_vec()].concat(),
+            [start_fields(!top, false), field(top), field(!top)].concat(),
+        ] {
+            push(&mut h, &bad, 140);
+            assert_eq!(dec.frames().len(), 1);
+            assert!(h.try_pull().is_none());
+        }
+        assert!(h.push_event(event::Eos::new()));
+        check_pair(&mut h, 100, top);
+        assert!(dec.frames().is_empty());
+        assert!(h.try_pull().is_none());
+    }
+}
+
+#[test]
+fn coded_repeat_overrides_nominal_duration_but_regular_frames_keep_input_timing() {
+    let mut h = decoder();
+    for (flags, duration) in [(0, 41), (0x02, 80), (0x82, 120)] {
+        let mut unit = low_delay(16);
+        unit[22 + 15] |= flags;
+        push_timed(
+            &mut h,
+            &unit,
+            u64::from(flags) * 100,
+            41,
+            BufferFlags::empty(),
+        );
+        let out = h.try_pull().unwrap();
+        assert_eq!(out.duration(), Some(ClockTime::from_mseconds(duration)));
+    }
+}
+
+#[test]
+fn parser_and_decoder_preserve_field_order_and_repeat_cadence() {
+    check_cadence("rsmpeg2videoparse");
+}
+
+#[test]
+#[ignore = "requires GStreamer's mpegvideoparse"]
+fn stock_parser_can_bundle_field_pairs_and_supply_nominal_repeat_durations() {
+    check_cadence("mpegvideoparse");
+}
+
+fn check_cadence(parser: &str) {
+    init();
+    // H.262 §6.3.10. A repeated first field spans three display periods
+    // in a mixed sequence, four or six in a progressive sequence.
+    for (progressive, top, repeat, duration) in [
+        (false, true, false, 40),
+        (false, false, false, 40),
+        (false, false, true, 60),
+        (false, true, true, 60),
+        (true, false, true, 80),
+        (true, true, true, 120),
+    ] {
+        let mut h = Harness::new_parse(&format!("{parser} ! rsmpeg2videodec"));
+        h.set_src_caps_str("video/mpeg,mpegversion=2,systemstream=false,parsed=false");
+        let mut unit = low_delay(16);
+        if repeat {
+            unit[22 + 15] |= 0x02 | if top { 0x80 } else { 0 };
+            if !progressive {
+                unit[6] = 32;
+                unit[17] = 0x82;
+                unit.extend([0, 0, 1, 2]);
+                unit.extend_from_slice(&PICTURE[21..]);
+            }
+        } else {
+            unit = [start_fields(top, true), field(!top)].concat();
+        }
+        let mut input = Buffer::from_mut_slice(unit);
+        input
+            .get_mut()
+            .unwrap()
+            .set_pts(ClockTime::from_mseconds(100));
+        h.push(input).unwrap();
+        assert!(h.push_event(event::Eos::new()));
+        let raw = h.try_pull().expect("missing decoded picture");
+        assert_eq!(raw.pts(), Some(ClockTime::from_mseconds(100)));
+        assert_eq!(raw.duration(), Some(ClockTime::from_mseconds(duration)));
+        let flags = raw.video_flags();
+        assert_eq!(flags.contains(Flags::TFF), top);
+        assert_eq!(flags.contains(Flags::RFF), repeat);
+        assert_eq!(flags.contains(Flags::INTERLACED), !repeat);
+        assert!(!flags.contains(Flags::ONEFIELD));
+        assert!(h.try_pull().is_none());
+    }
+}
+
+#[test]
+fn missing_timestamps_follow_previous_duration_across_repeat_and_rate_change() {
+    init();
+    let mut h = Harness::new_parse("rsmpeg2videoparse ! rsmpeg2videodec");
+    h.set_src_caps_str("video/mpeg,mpegversion=2,systemstream=false,parsed=false");
+    let mut first = low_delay(16);
+    first[22 + 15] |= 0x02; // repeat for two 25 Hz frame periods
+    let mut second = low_delay(16);
+    second[7] = 0x14; // 30000/1001 Hz
+    let mut input = Buffer::from_mut_slice([first, second, PICTURE.to_vec()].concat());
+    input.get_mut().unwrap().set_dts(ClockTime::ZERO);
+    h.push(input).unwrap();
+    assert!(h.push_event(event::Eos::new()));
+    for (pts, duration) in [
+        (0, 80_000_000),
+        (80_000_000, 33_366_666),
+        (113_366_666, 33_366_666),
+    ] {
+        let out = h.try_pull().unwrap();
+        assert_eq!(out.pts(), Some(ClockTime::from_nseconds(pts)));
+        assert_eq!(out.duration(), Some(ClockTime::from_nseconds(duration)));
+    }
 }

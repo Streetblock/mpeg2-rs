@@ -1,9 +1,9 @@
-//! Presentation order for H.262 frame pictures (§6.1.1, Annex C).
+//! Presentation order for H.262 frames and paired fields (§6.1.1, Annex C).
 use super::{DecodeError, Decoder, Frame, PictureInfo};
 
 /// Decode in coded order and borrow frames in display order.
 ///
-/// Supply one complete access unit and an application tag per call. The tag
+/// Supply one frame, a single field or a field pair and a tag per call. The tag
 /// (for example a presentation timestamp) follows the picture, even across a
 /// group boundary. Use `()` if no tag is needed. The decoder holds at most
 /// one output back, borrowing the same storage used for motion compensation.
@@ -32,6 +32,7 @@ pub struct DisplayDecoder<T = ()> {
     // Always describes decoder.latest, even when a failed decode has
     // invalidated that picture for prediction. No frame storage is copied.
     pending: Option<(T, PictureInfo)>,
+    first_tag: Option<T>,
 }
 
 impl<T> Default for DisplayDecoder<T> {
@@ -46,6 +47,7 @@ impl<T> DisplayDecoder<T> {
         Self {
             decoder: Decoder::new(),
             pending: None,
+            first_tag: None,
         }
     }
 
@@ -53,17 +55,25 @@ impl<T> DisplayDecoder<T> {
     /// Use this on a seek or an input discontinuity.
     pub fn reset(&mut self) {
         self.pending = None;
+        self.first_tag = None;
         self.decoder.reset();
     }
 
     /// Invalidate prediction after loss. Completed output remains drainable.
     pub fn discard_reference(&mut self) {
+        self.first_tag = None;
         self.decoder.discard_reference();
     }
 
     /// Tag of the delayed reference picture, if any.
     pub fn pending(&self) -> Option<&T> {
         self.pending.as_ref().map(|(tag, _)| tag)
+    }
+
+    /// Tag of a first field awaiting its partner. This can coexist with
+    /// a complete reference waiting for display in [`Self::pending`].
+    pub fn pending_field(&self) -> Option<&T> {
+        self.first_tag.as_ref()
     }
 
     /// Format of the delayed reference picture. When switching to a
@@ -77,9 +87,24 @@ impl<T> DisplayDecoder<T> {
     /// Decode one picture. A B-picture is ready immediately. An I- or
     /// P-picture releases the previous reference for display. In a low-delay
     /// sequence pictures are ready immediately if no older output is pending.
-    /// A rejected input consumes its tag but never overwrites pending output.
+    /// The first field of a pair returns `None`. Its tag follows the woven
+    /// frame and the second tag is dropped. A rejected input discards any
+    /// unpaired field but never overwrites completed pending output.
     pub fn push(&mut self, data: &[u8], tag: T) -> Result<Option<(T, Frame<'_>)>, DecodeError> {
-        let info = self.decoder.reconstruct(data, false)?;
+        // A new sequence or group can replace an abandoned first field.
+        let first = self
+            .first_tag
+            .take()
+            .filter(|_| data.starts_with(&[0, 0, 1, 0]));
+        let Some(info) = self.decoder.reconstruct(data, false)? else {
+            self.first_tag = Some(tag);
+            return Ok(None);
+        };
+        let tag = if info.picture.picture_structure != 3 {
+            first.unwrap_or(tag)
+        } else {
+            tag
+        };
         if info.picture.coding_type == 3 {
             return Ok(Some((tag, info.frame(&self.decoder.b_pixels))));
         }
@@ -93,8 +118,11 @@ impl<T> DisplayDecoder<T> {
     }
 
     /// Return the final delayed reference exactly once. Use when no more
-    /// B-pictures preceding it can arrive. Prediction state is retained.
+    /// B-pictures preceding it can arrive. Drop any unpaired field and
+    /// retain completed references.
     pub fn drain(&mut self) -> Option<(T, Frame<'_>)> {
+        self.first_tag = None;
+        self.decoder.first_field = None;
         self.pending
             .take()
             .map(|(tag, info)| (tag, info.frame(&self.decoder.latest)))
