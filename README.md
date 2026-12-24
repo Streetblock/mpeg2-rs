@@ -3,8 +3,8 @@
 `mpeg2` is a `no_std` Rust library for MPEG-2 transport streams and video. Read a
 single frame with `Packet` or recover packet boundaries in a byte stream
 with `Synchronizer`. Enable `alloc` to select a program and extract its
-elementary streams with `Demuxer`, or to decode I- and P-pictures with
-`video::Decoder`. Framing an elementary video stream with
+elementary streams with `Demuxer`, or to decode I-, P- and B-pictures with
+`video::DisplayDecoder`. Framing an elementary video stream with
 `video::Parser` requires no features. The workspace also provides a
 [GStreamer plugin](#gstreamer-plugin). This project is independent of the MPEG group.
 
@@ -133,59 +133,76 @@ and at least one slice with a valid header and payload bits. Corruption
 inside macroblocks, including truncation mid-block, requires a decoder to
 detect. Scalable sequences are rejected.
 
-## Decode I- and P-pictures
+## Decode I-, P- and B-pictures
 
-Enable `alloc` for [`video::Decoder`](src/video/decoder.rs). The development
-version supports non-scalable 4:2:0 frame pictures with even dimensions up
-to 720 × 576. It handles forward frame prediction with half-sample motion,
+With `alloc`, the development version supports non-scalable 4:2:0 frame
+pictures with even dimensions up to 720 × 576. It handles forward,
+backward and bidirectional frame prediction with half-sample motion,
 skipped macroblocks, and frame or field DCT within a frame. Separate field
-pictures, field prediction, dual prime and B-picture reconstruction remain
-unsupported. The published 0.1.0 release provides `video::IntraDecoder`
-for I-pictures only.
+pictures, field prediction and dual prime remain unsupported.
 
-Pass one complete access unit per call in coded order, including its
+| API | Output | Reusable picture buffers |
+| --- | --- | --- |
+| [`video::DisplayDecoder<T>`](src/video/decoder/display.rs) | Display order, with the caller's tag | Up to three |
+| [`video::Decoder`](src/video/decoder.rs) | Coded order, one picture per successful call | Up to three |
+| `video::IntraDecoder` | I-pictures only, as in the published 0.1.0 release | One |
+
+Feed one complete access unit at a time in coded order, including its
 leading headers. Start with a sequence header and an independent picture.
-Keep the same decoder across calls.
+For playback, pass a timestamp or another tag with each picture. For
+example, coded input `I0 P3 B1 B2` produces `I0 B1 B2 P3` after draining.
+The tag follows its original picture. No timestamp sorting is required.
 
 ```rust
-use mpeg2::video::{DecodeError, Decoder};
+use mpeg2::video::{DecodeError, DisplayDecoder, Frame};
 
-fn consume(decoder: &mut Decoder, coded: &[u8]) -> Result<(), DecodeError> {
-    let frame = match decoder.decode(coded) {
-        Ok(frame) => frame,
-        Err(DecodeError::NotIntra) => return Ok(()), // skip B-pictures
-        Err(error) => return Err(error),
-    };
-    for plane in [frame.y, frame.cb, frame.cr] {
-        for row in plane.rows() {
-            assert_eq!(row.len(), plane.width());
+fn play<'a>(
+    input: impl Iterator<Item = (&'a [u8], u64)>,
+    mut show: impl FnMut(u64, Frame<'_>),
+) -> Result<(), DecodeError> {
+    let mut decoder = DisplayDecoder::new();
+    for (coded, pts) in input {
+        if let Some((pts, frame)) = decoder.push(coded, pts)? {
+            show(pts, frame);
         }
+    }
+    if let Some((pts, frame)) = decoder.drain() {
+        show(pts, frame);
     }
     Ok(())
 }
 ```
 
-The two reusable picture buffers hold up to 622,080 sample bytes each.
-One is read-only during prediction, the other receives the new picture.
-Each plane has its own stride and visible dimensions. Use `rows()` for packed
-output or `data()` for macroblock-padded storage. `IntraDecoder` continues
-to use a single buffer and returns `DecodeError::NotIntra` for both P and B.
+`DisplayDecoder` delays one reference picture until the next I- or
+P-picture arrives. B-pictures are ready immediately. Call `drain()` at EOF
+even if the stream contains a sequence end code. A second drain returns
+`None`. Low-delay sequences output immediately. When switching to low delay,
+drain any new low-delay picture reported by `pending_sequence()` after the
+previous sequence's last output.
 
-Both decoders process matrix updates even when skipping B-pictures. A
-failed reconstruction never returns partial pixels. After losing a
-reference, call `discard_reference()` on `Decoder` if the headers are still
-valid. Inter prediction returns `DecodeError::MissingReference` until an
-independent picture is decoded. This new variant needs a match arm in code
-that previously matched all `DecodeError` variants. After malformed headers,
-a seek or an input change, resume with a sequence header. Call `reset()` on
-a seek or input change.
+Two I/P buffers alternate. B-pictures use a third buffer on demand and
+never overwrite references. Each buffer holds at most 622,080 sample
+bytes. Each plane has its own stride and visible dimensions. Use `rows()`
+for visible rows and `data()` for macroblock-padded storage.
+
+After a seek or input change, call `reset()` and resume with a sequence
+header. A broken link, a closed group or a missing earlier reference
+prevents prediction from the previous group. Leading B-pictures using
+only backward prediction or intra coding can still decode. If a necessary
+reference is missing, `DecodeError::MissingReference` lets the caller skip
+the affected picture. Add an arm for this variant to exhaustive matches
+written for 0.1.0. On known loss, `discard_reference()` invalidates
+prediction while retaining headers and completed output. Malformed
+headers require a new sequence header. No partial picture is returned.
+`IntraDecoder` processes matrix updates and returns `DecodeError::NotIntra`
+for both P- and B-pictures.
 
 ## GStreamer plugin
 
 The separate `gst-plugin-mpeg2rs` package builds the `mpeg2rs` plugin. Its
 `rsmpeg2tsdemux` element uses the Rust synchronizer and demuxer.
 `rsmpeg2videoparse` uses the Rust video parser and `rsmpeg2videodec`
-reconstructs I- and P-pictures. All three elements have rank
+outputs I-, P- and B-pictures in display order. All three elements have rank
 NONE, so applications can select them explicitly without changing playback in
 other pipelines. The default workspace member is the standalone library.
 
@@ -194,8 +211,8 @@ files for GStreamer 1.20 or newer, including GstBase, GstVideo and GLib.
 On Ubuntu these include `libgstreamer1.0-dev`,
 `libgstreamer-plugins-base1.0-dev` and `libglib2.0-dev`.
 Use the [Rust bindings setup guide](https://docs.rs/gstreamer/0.25.4/gstreamer/#installation)
-for other platforms. The following example decodes a recording with an
-MPEG-2 video track using the two Rust elements and the installed libav decoder.
+for other platforms. The following example decodes a recording with a
+frame-coded MPEG-2 video track using the three Rust elements.
 
 ```sh
 cargo build --locked -p gst-plugin-mpeg2rs --release
@@ -204,25 +221,25 @@ gst-inspect-1.0 rsmpeg2tsdemux
 gst-inspect-1.0 rsmpeg2videoparse
 gst-inspect-1.0 rsmpeg2videodec
 gst-launch-1.0 filesrc location=recording.ts ! rsmpeg2tsdemux ! \
-  rsmpeg2videoparse ! avdec_mpeg2video ! fakesink
+  rsmpeg2videoparse ! rsmpeg2videodec ! fakesink
 ```
 
-This example generates 50 frames with forward prediction and decodes
+This example generates 50 frames including B-pictures and decodes
 them to planar I420 with the Rust decoder. The installed libav plugin
 provides the encoder.
 
 ```sh
 gst-launch-1.0 -q videotestsrc num-buffers=50 pattern=ball motion=sweep ! \
   video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
-  avenc_mpeg2video max-bframes=0 gop-size=25 ! rsmpeg2videoparse ! \
+  avenc_mpeg2video max-bframes=2 gop-size=25 ! rsmpeg2videoparse ! \
   rsmpeg2videodec ! video/x-raw,format=I420 ! fakesink sync=false
 ```
 
 The decoder uses [GstVideoDecoder](https://gstreamer.freedesktop.org/documentation/video/gstvideodecoder.html)
-and accepts `parsed=true`. It preserves I/P presentation timestamps and
-drops B-pictures. Damaged references and gaps stop prediction until an
-independent frame arrives. Flush and discontinuities require a fresh
-sequence header. Use a full decoder for playback that includes B-pictures.
+and accepts `parsed=true`. It associates each output with the original input
+frame and presentation timestamp. It reports one frame of latency, or zero
+for low-delay sequences. EOS releases the final picture. A flush discards
+pending output. After a discontinuity supply a fresh sequence header.
 
 The parser uses [GstBaseParse](https://gstreamer.freedesktop.org/documentation/base/gstbaseparse.html)
 for buffering and draining. It outputs `video/mpeg, mpegversion=2,
@@ -286,15 +303,15 @@ comparison separately.
 ```sh
 cargo test --locked
 cargo test --locked --all-features
-MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra --test prediction
+MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robustness --test demux --test video --test intra --test prediction --test bidirectional
 cargo test --locked --features alloc --test gstreamer --test prediction_reference -- --ignored
 ```
 
 The last command requires `gst-launch-1.0`, `videotestsrc`, `mpeg2enc`,
 `mpegvideoparse`, `mpegtsmux`, `tsdemux` and the GStreamer libav plugin.
 It compares elementary video bytes and PTS with GStreamer's demuxer and
-checks each visible Y, Cb and Cr plane against libav on two generated I/P
-sequences.
+checks every visible Y, Cb and Cr plane against libav on generated I/P and
+I/P/B sequences, including random access to open and closed groups.
 
 For future stream processing, let callers limit buffering.
 Use `alloc` for components that benefit from owned storage, such as reference
@@ -370,7 +387,7 @@ demuxer for GStreamer. It covers MPEG-2 video parsing, decoding and encoding
 The library currently extracts a selected program's PES payloads. Some
 section-based stream types are passed through as raw TS payloads. Scrambled
 payloads are reported and discarded. The Rust video parser frames coded
-pictures. The Rust decoder handles frame-based I/P prediction. Bidirectional
+pictures. The Rust decoder supports frame-based I/P/B decoding. Field
 prediction, separate field pictures and video encoding are future work.
 
 ## License

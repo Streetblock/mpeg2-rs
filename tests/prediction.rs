@@ -221,7 +221,8 @@ fn only_an_ordinary_b_picture_preserves_the_reference() {
     let mut dec = Decoder::new();
     dec.decode(&sample()).unwrap();
     let copy = predicted(&[COPY]);
-    assert_eq!(dec.decode(&b).unwrap_err(), DecodeError::NotIntra);
+    // Only the future anchor exists, but this B-picture needs both.
+    assert_eq!(dec.decode(&b).unwrap_err(), DecodeError::MissingReference);
     assert_eq!(dec.decode(&copy).unwrap().y.data(), [129; 256]);
     for header in [pictures::GROUP, &sequence(16, 16)] {
         dec.decode(&sample()).unwrap();

@@ -1,16 +1,22 @@
-//! Packetized MPEG-2 I/P pictures to raw I420 in a negotiated GstVideoDecoder pool.
+//! Packetized MPEG-2 I/P/B pictures to I420 in presentation order.
 use gst::{BufferFlags, FlowError, FlowSuccess, glib};
 use gst_video::{
     VideoCodecFrame, VideoCodecFrameFlags, VideoCodecState, VideoFormat, VideoFrameRef, VideoInfo,
     prelude::*, subclass::prelude::*, video_codec_state::Readable,
 };
-use mpeg2::video::{DecodeError, Decoder, Sequence};
+use mpeg2::video::{DecodeError, DisplayDecoder, Frame, Sequence};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 struct Session {
-    decoder: Decoder,
+    // GstVideoDecoder retains its own reference to each unfinished frame.
+    // Keep only the frame number alongside the core's delayed picture.
+    decoder: DisplayDecoder<u32>,
+    output: Output,
+}
+
+struct Output {
     input: VideoCodecState<'static, Readable>,
-    output: Option<(Sequence, VideoInfo)>,
+    negotiated: Option<(Sequence, VideoInfo)>,
 }
 
 #[derive(Default)]
@@ -37,9 +43,9 @@ impl ElementImpl for VideoDec {
     fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
         static METADATA: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
             gst::subclass::ElementMetadata::new(
-                "Rust MPEG-2 I/P decoder",
+                "Rust MPEG-2 video decoder",
                 "Codec/Decoder/Video",
-                "Decode MPEG-2 I- and P-pictures to I420, skipping B-pictures",
+                "Decode MPEG-2 I-, P- and B-pictures to I420 in presentation order",
                 "mpeg2-rs contributors",
             )
         });
@@ -70,6 +76,36 @@ impl VideoDec {
     fn session(&self) -> MutexGuard<'_, Option<Box<Session>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    // GstVideoDecoder serializes frames with its stream lock. Never hold
+    // the session mutex across negotiation, buffer allocation or a push.
+    fn process(&self, frame: Option<VideoCodecFrame>) -> Result<FlowSuccess, FlowError> {
+        let obj = self.obj();
+        let Some(mut session) = self.session().take() else {
+            if let Some(frame) = frame {
+                obj.release_frame(frame);
+                return Err(FlowError::NotNegotiated);
+            }
+            return Ok(FlowSuccess::Ok);
+        };
+        let result = match frame {
+            Some(frame) => session.submit(&obj, frame),
+            None => session.drain(&obj),
+        };
+        if result.is_err() {
+            session.reset(&obj);
+        }
+        *self.session() = Some(session);
+        result
+    }
+
+    fn reset(&self) {
+        let Some(mut session) = self.session().take() else {
+            return;
+        };
+        session.reset(&self.obj());
+        *self.session() = Some(session);
+    }
 }
 
 impl VideoDecoderImpl for VideoDec {
@@ -77,28 +113,38 @@ impl VideoDecoderImpl for VideoDec {
         &self,
         input: &VideoCodecState<'static, Readable>,
     ) -> Result<(), gst::LoggableError> {
+        // Finish the old sequence before switching the input caps used
+        // for output negotiation. The base class may already have drained.
+        self.drain().map_err(|error| {
+            gst::loggable_error!(gst::CAT_RUST, "Cannot drain before format change: {error}")
+        })?;
         *self.session() = Some(Box::new(Session {
-            decoder: Decoder::new(),
-            input: input.clone(),
-            output: None,
+            decoder: DisplayDecoder::new(),
+            output: Output {
+                input: input.clone(),
+                negotiated: None,
+            },
         }));
         Ok(())
     }
 
     fn flush(&self) -> bool {
-        if let Some(session) = self.session().as_mut() {
-            session.decoder.reset();
-        }
+        self.reset();
         true
     }
 
     fn sink_event(&self, event: gst::Event) -> bool {
-        if let Some(session) = self.session().as_mut() {
-            match event.view() {
-                gst::EventView::StreamStart(_) => session.decoder.reset(),
-                gst::EventView::Gap(_) => session.decoder.discard_reference(),
-                _ => {}
+        match event.view() {
+            gst::EventView::StreamStart(_) => self.reset(),
+            gst::EventView::Gap(_) => {
+                if self.drain().is_err() {
+                    return false;
+                }
+                if let Some(session) = self.session().as_mut() {
+                    session.decoder.discard_reference();
+                }
             }
+            _ => {}
         }
         self.parent_sink_event(event)
     }
@@ -108,63 +154,146 @@ impl VideoDecoderImpl for VideoDec {
         self.parent_stop()
     }
 
-    fn handle_frame(&self, mut frame: VideoCodecFrame) -> Result<FlowSuccess, FlowError> {
-        // GstVideoDecoder serializes frames with its stream lock. Let go of
-        // our mutex before any downstream caps, allocation or buffer calls.
-        let obj = self.obj();
-        let mut session = self.session().take().ok_or(FlowError::NotNegotiated)?;
-        let result = session.decode(&obj, &mut frame);
-        *self.session() = Some(session);
-        match result {
-            Ok(true) => obj.finish_frame(frame),
-            Ok(false) => obj.drop_frame(frame),
-            Err(error) => {
-                obj.release_frame(frame);
-                Err(error)
-            }
-        }
+    fn handle_frame(&self, frame: VideoCodecFrame) -> Result<FlowSuccess, FlowError> {
+        self.process(Some(frame))
+    }
+
+    fn drain(&self) -> Result<FlowSuccess, FlowError> {
+        self.process(None)
+    }
+
+    fn finish(&self) -> Result<FlowSuccess, FlowError> {
+        self.drain()
     }
 }
 
 impl Session {
-    fn decode(
+    fn reset(&mut self, obj: &crate::VideoDec) {
+        if let Some(&id) = self.decoder.pending()
+            && let Some(frame) = obj.frame(id as i32)
+        {
+            obj.release_frame(frame);
+        }
+        self.decoder.reset();
+    }
+
+    fn drain(&mut self, obj: &crate::VideoDec) -> Result<FlowSuccess, FlowError> {
+        let Some((id, picture)) = self.decoder.drain() else {
+            return Ok(FlowSuccess::Ok);
+        };
+        let frame = obj.frame(id as i32).ok_or(FlowError::Error)?;
+        self.output.send(obj, frame, picture)
+    }
+
+    fn submit(
         &mut self,
         obj: &crate::VideoDec,
-        frame: &mut VideoCodecFrame,
-    ) -> Result<bool, FlowError> {
-        let picture = {
-            let input = frame.input_buffer().ok_or(FlowError::Error)?;
+        frame: VideoCodecFrame,
+    ) -> Result<FlowSuccess, FlowError> {
+        let id = frame.system_frame_number();
+        let decoded = {
+            let Some(input) = frame.input_buffer() else {
+                obj.release_frame(frame);
+                return Err(FlowError::Error);
+            };
             if input.flags().contains(BufferFlags::DISCONT) {
-                self.decoder.reset();
+                self.reset(obj);
             }
-            // A missing or damaged picture may itself have been a reference.
-            // Wait for an independent picture before accepting predictions.
+            // Deliver the last known-good picture before a gap, then
+            // invalidate prediction until an independent reference arrives.
             if input
                 .flags()
                 .intersects(BufferFlags::CORRUPTED | BufferFlags::GAP)
                 || frame.flags().contains(VideoCodecFrameFlags::CORRUPTED)
             {
+                if let Err(error) = self.drain(obj) {
+                    obj.release_frame(frame);
+                    return Err(error);
+                }
                 self.decoder.discard_reference();
-                return Ok(false);
+                return obj.drop_frame(frame);
             }
-            let map = input.map_readable().map_err(|_| FlowError::Error)?;
-            match self.decoder.decode(map.as_slice()) {
-                Ok(picture) => picture,
-                Err(DecodeError::NotIntra | DecodeError::MissingReference) => return Ok(false),
-                Err(DecodeError::Allocation) => {
-                    gst::element_error!(
-                        obj,
-                        gst::ResourceError::NoSpaceLeft,
-                        ("Cannot allocate an MPEG-2 picture")
-                    );
-                    return Err(FlowError::Error);
-                }
-                Err(error) => {
-                    gst::warning!(gst::CAT_RUST, obj = obj, "Dropping MPEG-2 picture: {error}");
-                    return Ok(false);
-                }
-            }
+            let Ok(map) = input.map_readable() else {
+                obj.release_frame(frame);
+                return Err(FlowError::Error);
+            };
+            self.decoder.push(map.as_slice(), id)
         };
+        match decoded {
+            Ok(None) => {
+                // A live pipeline may query latency before the first output.
+                if let Some(seq) = self.decoder.pending_sequence() {
+                    Output::set_latency(obj, seq);
+                }
+                Ok(FlowSuccess::Ok)
+            }
+            Ok(Some((ready, picture))) => {
+                // A B-picture is ready immediately. When a new anchor
+                // arrives, finish the previous anchor with its own PTS.
+                let output = if ready == id {
+                    frame
+                } else {
+                    obj.frame(ready as i32).ok_or(FlowError::Error)?
+                };
+                let flow = self.output.send(obj, output, picture)?;
+                // A low-delay sequence can begin without a caps change.
+                // Its first picture may have released the previous sequence's
+                // final anchor. Deliver both before accepting the next input.
+                if self.decoder.pending_sequence().is_some_and(|s| s.low_delay) {
+                    self.drain(obj)
+                } else {
+                    Ok(flow)
+                }
+            }
+            Err(DecodeError::Allocation) => {
+                obj.release_frame(frame);
+                gst::element_error!(
+                    obj,
+                    gst::ResourceError::NoSpaceLeft,
+                    ("Cannot allocate an MPEG-2 picture")
+                );
+                Err(FlowError::Error)
+            }
+            Err(error) => {
+                if error != DecodeError::MissingReference {
+                    gst::warning!(gst::CAT_RUST, obj = obj, "Dropping MPEG-2 picture: {error}");
+                }
+                obj.drop_frame(frame)
+            }
+        }
+    }
+}
+
+impl Output {
+    fn set_latency(obj: &crate::VideoDec, seq: Sequence) {
+        let (n, d) = seq.frame_rate;
+        let latency = if seq.low_delay {
+            gst::ClockTime::ZERO
+        } else {
+            gst::ClockTime::from_nseconds(1_000_000_000 * u64::from(d) / u64::from(n))
+        };
+        obj.set_latency(latency, latency);
+    }
+
+    fn send(
+        &mut self,
+        obj: &crate::VideoDec,
+        mut frame: VideoCodecFrame,
+        picture: Frame<'_>,
+    ) -> Result<FlowSuccess, FlowError> {
+        if let Err(error) = self.write(obj, &mut frame, picture) {
+            obj.release_frame(frame);
+            return Err(error);
+        }
+        obj.finish_frame(frame)
+    }
+
+    fn write(
+        &mut self,
+        obj: &crate::VideoDec,
+        frame: &mut VideoCodecFrame,
+        picture: Frame<'_>,
+    ) -> Result<(), FlowError> {
         // The coded picture determines random access even when upstream did
         // not supply DELTA_UNIT. The raw I420 output is always self-contained.
         if picture.picture.coding_type == 1 {
@@ -173,7 +302,8 @@ impl Session {
             frame.unset_flags(VideoCodecFrameFlags::SYNC_POINT);
         }
         let seq = picture.sequence;
-        if self.output.as_ref().is_none_or(|(old, _)| old != &seq) {
+        if self.negotiated.as_ref().is_none_or(|(old, _)| old != &seq) {
+            Self::set_latency(obj, seq);
             let mut state = obj.set_interlaced_output_state(
                 VideoFormat::I420,
                 if seq.progressive_sequence {
@@ -196,9 +326,9 @@ impl Session {
                 .map_err(|_| FlowError::NotNegotiated)?;
             state.set_info(info.clone());
             obj.negotiate(state)?;
-            self.output = Some((seq, info));
+            self.negotiated = Some((seq, info));
         }
-        let (_, info) = self.output.as_ref().ok_or(FlowError::NotNegotiated)?;
+        let (_, info) = self.negotiated.as_ref().ok_or(FlowError::NotNegotiated)?;
         obj.allocate_output_frame(frame, None)?;
         let buffer = frame.output_buffer_mut().ok_or(FlowError::Error)?;
         crate::video::set_field_flags(buffer, picture.picture);
@@ -229,6 +359,6 @@ impl Session {
                 }
             }
         }
-        Ok(true)
+        Ok(())
     }
 }

@@ -138,9 +138,9 @@ impl Fixture {
         pts
     }
 
-    fn check_seeks(&self, reference: &[u64], parser: &str) {
+    fn check_seeks(&self, reference: &[u64], parser: &str, decoder: &str) {
         let pipeline = gst::parse::launch(&format!(
-            "filesrc name=source ! rsmpeg2tsdemux ! {parser} ! avdec_mpeg2video !
+            "filesrc name=source ! rsmpeg2tsdemux ! {parser} ! {decoder} !
              video/x-raw,format=I420 ! fakesink name=out",
         ))
         .unwrap()
@@ -178,7 +178,15 @@ impl Fixture {
         for (index, pts, pixels) in samples {
             let frame = fs::read(self.dir.join(format!("tsdemux-{index:02}.yuv"))).unwrap();
             assert_eq!(pts, Some(gst::ClockTime::from_nseconds(reference[index])));
-            assert!(pixels == frame, "incorrect preroll frame for index {index}");
+            let tolerance = if decoder == DECODER { 3 } else { 0 };
+            assert_eq!(pixels.len(), frame.len());
+            assert!(
+                pixels
+                    .iter()
+                    .zip(frame)
+                    .all(|(&a, b)| a.abs_diff(b) <= tolerance),
+                "incorrect preroll frame for {decoder} at index {index}"
+            );
         }
     }
 }
@@ -223,15 +231,16 @@ fn compares_decoded_frames_and_presentation_timestamps() {
     gst::init().unwrap();
     gstmpeg2rs::plugin_register_static().unwrap();
     for parser in ["mpegvideoparse", PARSER] {
-        fixture.check_seeks(&reference, parser);
+        fixture.check_seeks(&reference, parser, "avdec_mpeg2video");
     }
+    fixture.check_seeks(&reference, PARSER, DECODER);
 }
 
 #[test]
 #[ignore = "requires the built plugin, GStreamer tools, avenc_mpeg2video, mpegvideoparse and libav"]
 fn resolution_change_and_drain_without_sequence_end() {
     let fixture = Fixture::new("resolution");
-    // Intra sequences avoid delayed reference pictures across the switch.
+    // Switch sizes without closing the first elementary stream.
     let mut stream = Vec::new();
     let mut sizes = Vec::new();
     for height in [128, 160] {
@@ -375,4 +384,96 @@ fn live_input_matches_the_same_transport_stream_decoded_from_disk() {
     assert_eq!(actual.len(), 50 * FRAME_BYTES);
     assert!(actual == fs::read(fixture.dir.join("reference.yuv")).unwrap());
     assert!(actual == fs::read(fixture.dir.join("parsed.yuv")).unwrap());
+}
+
+// Some encoders stamp buffers in coded order. Construct a TS with distinct
+// DTS and PTS using the original picture headers, independent of our parser.
+// H.262 §6.3.9 counts temporal_reference in display order within a GOP.
+fn mux_in_display_time(fixture: &Fixture, closed: bool) {
+    fixture.run(
+        "gst-launch-1.0",
+        &format!(
+            "-q videotestsrc num-buffers={FRAMES} pattern=ball motion=sweep !
+             video/x-raw,format=I420,width=352,height=288,framerate=25/1 !
+             mpeg2enc format=3 b-per-refframe=2 closed-gop={closed}
+             min-gop-size=12 max-gop-size=12 ! mpegvideoparse !
+             multifilesink location=au-%02d.m2v"
+        ),
+    );
+    let mut mux = gst_check::Harness::new_parse("identity ! mpegtsmux");
+    mux.set_src_caps_str(
+        "video/mpeg,mpegversion=2,parsed=true,systemstream=false,width=352,height=288,framerate=25/1",
+    );
+    let mut base = 0;
+    let mut display = Vec::new();
+    let mut leading = false;
+    for index in 0..FRAMES {
+        let bytes = fs::read(fixture.dir.join(format!("au-{index:02}.m2v"))).unwrap();
+        let header = bytes
+            .windows(6)
+            .find(|h| h.starts_with(&[0, 0, 1, 0]))
+            .unwrap();
+        let temporal = usize::from(u16::from_be_bytes([header[4], header[5]]) >> 6);
+        if let Some(group) = bytes.windows(8).find(|h| h.starts_with(&[0, 0, 1, 0xb8])) {
+            base = index;
+            let independent = group[7] & 0x40 != 0;
+            assert!(!closed || independent);
+            leading |= !independent && temporal > 0;
+        }
+        let position = base + temporal;
+        display.push(position);
+        let mut buffer = gst::Buffer::from_mut_slice(bytes);
+        let input = buffer.get_mut().unwrap();
+        // Shift display by one frame so even the earliest B-frame
+        // has a presentation timestamp at or after its decode time.
+        input.set_dts(gst::ClockTime::from_mseconds(40 * index as u64));
+        input.set_pts(gst::ClockTime::from_mseconds(40 * (position + 1) as u64));
+        mux.push(buffer).unwrap();
+    }
+    assert!(display.windows(2).any(|p| p[0] > p[1]));
+    assert_eq!(
+        leading, !closed,
+        "expected leading B-pictures only in open GOPs"
+    );
+    display.sort_unstable();
+    assert_eq!(display, (0..FRAMES).collect::<Vec<_>>());
+    assert!(mux.push_event(gst::event::Eos::new()));
+    let mut ts = Vec::new();
+    while let Some(buf) = mux.pull_until_eos().unwrap() {
+        ts.extend_from_slice(buf.map_readable().unwrap().as_slice());
+    }
+    fs::write(fixture.dir.join("reordered.ts"), ts).unwrap();
+}
+
+#[test]
+#[ignore = "requires the built plugin, GStreamer tools, mpeg2enc, mpegtsmux and libav"]
+fn b_picture_pixels_and_timestamps_match_libav_for_open_and_closed_groups() {
+    gst::init().unwrap();
+    let fixture = Fixture::new("reordered");
+    for closed in [false, true] {
+        mux_in_display_time(&fixture, closed);
+        let expected = fixture.decode(
+            "filesrc location=reordered.ts ! tsdemux",
+            "mpegvideoparse",
+            "libav",
+            "video/x-raw,format=I420",
+        );
+        assert_eq!(expected.len(), FRAMES);
+        assert!(
+            expected
+                .windows(2)
+                .all(|p| p[0].checked_add(40_000_000) == Some(p[1])),
+            "{expected:?}"
+        );
+        let actual = fixture.compare_i420(
+            "filesrc location=reordered.ts ! rsmpeg2tsdemux",
+            "libav",
+            &[FRAME_BYTES; FRAMES],
+            3,
+        );
+        assert_eq!(
+            actual, expected,
+            "presentation order for closed_gop={closed}"
+        );
+    }
 }

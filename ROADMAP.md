@@ -2,8 +2,8 @@
 
 **Stand 24. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
 Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
-codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I- und
-P-Bilder. Als Nächstes folgen B-Bilder. Die Bildrekonstruktion
+codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I-, P- und
+B-Bilder. Als Nächstes folgen Halbbilder und Feldprädiktion. Die Bildrekonstruktion
 nutzen wir später auch im Encoder. Der TS-Muxer kann parallel entstehen.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
@@ -187,8 +187,8 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | --- | --- | --- |
 | 5a · umgesetzt | I-Bilder, variable Codelängen, DC-Prädiktion, Koeffizienten, Scanreihenfolge, inverse Quantisierung, Mismatch Control und IDCT | Bekannte Blöcke und Intra-Sequenzen gegen Sollwerte prüfen |
 | 5b · umgesetzt | P-Bilder, Bewegungsvektoren, Halbpixelinterpolation, übersprungene Makroblöcke und Referenzbilder | Bewegte Motive und Bildränder ohne zunehmende Abweichungen rekonstruieren |
-| 5c · als Nächstes | B-Bilder, bidirektionale Prädiktion, offene und geschlossene GOPs, verzögerte Ausgabe | Bildzahl, Präsentationsreihenfolge und letzte gepufferte Referenz nach Streamende prüfen |
-| 5d | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
+| 5c · umgesetzt | B-Bilder, bidirektionale Prädiktion, offene und geschlossene GOPs, verzögerte Ausgabe | Bildzahl, Präsentationsreihenfolge und letzte gepufferte Referenz nach Streamende prüfen |
+| 5d · als Nächstes | Bild- und Halbbildcodierung, Field-DCT, Feldprädiktion, 16×8, Dual Prime, Wiederholungsflags | 576i/25 und 480i/29,97 mit beiden Feldreihenfolgen und Sequenzwechseln prüfen |
 
 **M5a · I-Bilder**
 
@@ -231,9 +231,38 @@ absolute Abweichung jeder Ebene jedes Bilds auf 0,10. Die Werte gelten
 für diese Testströme. Der [Messbericht](benchmarks/README.md#videodecoder)
 enthält Durchsatz, Speicherbedarf und Decodierzeiten.
 
-Das Plugin überspringt B-Bilder. Bei einem beschädigten Referenzbild
-oder einer Lücke wartet es auf ein unabhängig decodierbares Bild.
+Bei einem beschädigten Referenzbild
+oder einer Lücke wartet das Plugin auf ein unabhängig decodierbares Bild.
 Nach Flush und Diskontinuität benötigt es einen neuen Sequenzheader.
+
+**M5c · B-Bilder und Präsentationsreihenfolge**
+
+[`Decoder`](src/video/decoder.rs) liefert I-, P- und B-Bilder in
+Codierreihenfolge. [`DisplayDecoder<T>`](src/video/decoder/display.rs)
+ordnet die Ausgabe für die Wiedergabe. Er gibt jedes Bild mit der
+zugehörigen Kennung oder dem ursprünglichen Zeitstempel zurück. Die
+zwei Referenzbilder bleiben während der Rekonstruktion eines B-Bilds
+unverändert. Erst bei Bedarf kommt ein dritter Puffer hinzu. Ein
+abschließendes `drain()` liefert die letzte ausstehende Referenz genau
+einmal. Bei `low_delay` entfällt die Umsortierung.
+
+Die [Kerntests](tests/bidirectional.rs) prüfen Vorwärts-, Rückwärts- und
+bidirektionale Prädiktion, Rundung, ausgelassene Makroblöcke, beschädigte
+Slices, GOP-Grenzen, `broken_link` und den Überlauf von `temporal_reference`.
+Beim Einstieg in eine offene GOP fehlen mitunter frühere Referenzen.
+Rückwärts oder ausschließlich intra codierte B-Bilder bleiben decodierbar.
+Der [libav-Vergleich](tests/prediction_reference.rs) prüft 120 Bilder mit
+75 B-Bildern und den erneuten Einstieg in die zweite GOP. Der offene
+Teststrom verlor beim Einstieg genau die beiden auf die vorherige GOP
+angewiesenen Bilder. Der geschlossene Teststrom lieferte alle Bilder.
+
+Das [GStreamer-Element](gstreamer/src/decoder.rs) ordnet die Ausgabe über
+die ursprünglichen Frame-Nummern zu und verwirft gepufferte Bilder beim
+Flush. Der [Pipeline-Test](gstreamer/tests/reference.rs) erzeugt getrennte
+DTS und PTS und vergleicht zwei TS-Sequenzen mit je 25 Bildern gegen
+`tsdemux`, `mpegvideoparse` und libav. Alle 50 PTS stimmten überein.
+Der [Messbericht](benchmarks/README.md#videodecoder) ergänzt den Vergleich
+mit 750 Bildern bei 720 × 576. Halbbilder und Feldprädiktion bleiben offen.
 
 **Abnahme für M5**
 

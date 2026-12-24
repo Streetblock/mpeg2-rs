@@ -1,6 +1,6 @@
 //! Native single-thread comparison. Input, AU splitting and verification are
 //! outside the timing window. All decoders receive the same access units.
-//! The mpeg2 mode requires a stream containing only I- and P-frame pictures.
+//! The mpeg2 mode includes reordering and draining for I/P/B frame pictures.
 #![forbid(unsafe_code)]
 use std::{
     fs::File,
@@ -32,11 +32,8 @@ fn decode(
     let mut counts = Counts::default();
     match mode {
         "mpeg2" => {
-            let mut decoder = mpeg2::video::Decoder::new();
-            for (i, range) in units.iter().enumerate() {
-                let frame = decoder
-                    .decode(&es[range.clone()])
-                    .unwrap_or_else(|e| panic!("AU {i} (I/P only): {e}"));
+            let mut decoder = mpeg2::video::DisplayDecoder::new();
+            let mut output = |frame: mpeg2::video::Frame<'_>| {
                 // Both dimensions are macroblock-aligned. Check each plane
                 // before comparing its backing buffer directly as I420.
                 for (plane, width, height) in [
@@ -52,6 +49,17 @@ fn decode(
                 }
                 emit(frame.y.data(), frame.cb.data(), frame.cr.data());
                 counts.frames += 1;
+            };
+            for (i, range) in units.iter().enumerate() {
+                if let Some(((), frame)) = decoder
+                    .push(&es[range.clone()], ())
+                    .unwrap_or_else(|e| panic!("AU {i}: {e}"))
+                {
+                    output(frame);
+                }
+            }
+            if let Some(((), frame)) = decoder.drain() {
+                output(frame);
             }
         }
         "filmcraft" => {
@@ -135,7 +143,7 @@ fn decode(
 // A separate pass keeps clock reads and per-picture statistics outside
 // the throughput measurement. Input is already split into access units.
 fn picture_times(es: &[u8], units: &[Range<usize>]) {
-    let mut times = [Vec::new(), Vec::new()];
+    let mut times = [Vec::new(), Vec::new(), Vec::new()];
     let mut decoder = mpeg2::video::Decoder::new();
     for range in units {
         let input = &es[range.clone()];
@@ -144,7 +152,7 @@ fn picture_times(es: &[u8], units: &[Range<usize>]) {
         let elapsed = start.elapsed();
         times[usize::from(frame.picture.coding_type - 1)].push(elapsed);
     }
-    for (name, mut samples) in ["I", "P"].into_iter().zip(times) {
+    for (name, mut samples) in ["I", "P", "B"].into_iter().zip(times) {
         if samples.is_empty() {
             continue;
         }

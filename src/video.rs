@@ -10,7 +10,7 @@ pub use syntax::*;
 #[cfg(feature = "alloc")]
 mod decoder;
 #[cfg(feature = "alloc")]
-pub use decoder::{DecodeError, Decoder, Frame, IntraDecoder, Plane};
+pub use decoder::{DecodeError, Decoder, DisplayDecoder, Frame, IntraDecoder, Plane};
 
 /// Upper bound on one coded picture, including its leading headers.
 /// This is a resource limit of this implementation, not a syntax limit.

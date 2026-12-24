@@ -1,4 +1,4 @@
-//! GStreamer adapters for MPEG-TS demultiplexing, video parsing and I/P decoding.
+//! GStreamer adapters for MPEG-TS demultiplexing, video parsing and I/P/B decoding.
 #![forbid(unsafe_code)]
 
 mod decoder;
@@ -21,7 +21,7 @@ glib::wrapper! {
 }
 
 glib::wrapper! {
-    /// MPEG-2 I/P picture decoder producing planar I420 video.
+    /// MPEG-2 I/P/B picture decoder producing planar I420 video.
     pub struct VideoDec(ObjectSubclass<decoder::VideoDec>)
         @extends gst_video::VideoDecoder, gst::Element, gst::Object;
 }

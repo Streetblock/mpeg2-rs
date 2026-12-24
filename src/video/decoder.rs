@@ -1,8 +1,10 @@
-//! Non-scalable H.262 I/P picture reconstruction (sections 6.2 and 7.1–7.6).
+//! Non-scalable H.262 I/P/B picture reconstruction (sections 6.2 and 7.1–7.6).
 use super::{AccessUnit, Parser, Picture, Sequence, Step, slice, start_code};
 use alloc::vec::Vec;
 use core::fmt;
 
+mod display;
+pub use display::DisplayDecoder;
 mod motion;
 mod transform;
 mod vlc;
@@ -10,7 +12,7 @@ mod vlc;
 /// Why the decoder could not produce a complete picture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeError {
-    /// B-picture, or P-picture passed to the intra-only decoder.
+    /// P- or B-picture passed to the intra-only decoder.
     NotIntra,
     /// Inter prediction needs a complete, compatible reference frame.
     MissingReference,
@@ -135,16 +137,17 @@ impl IntraDecoder {
     /// Decode exactly one framed I-picture. P and B pictures still update
     /// sequence state but return [`DecodeError::NotIntra`].
     pub fn decode(&mut self, data: &[u8]) -> Result<Frame<'_>, DecodeError> {
-        self.0.decode_picture(data, true)
+        let info = self.0.reconstruct(data, true)?;
+        Ok(info.frame(&self.0.latest))
     }
 }
 
-/// Decode MPEG-2 4:2:0 I- and P-frame pictures up to 720 × 576.
+/// Decode MPEG-2 4:2:0 I-, P- and B-frame pictures up to 720 × 576.
 ///
 /// Supply complete access units in coded order, starting with a sequence
-/// header. Output borrows the current picture. The next P-picture predicts
-/// from it without copying a whole reference frame. B-pictures update
-/// headers but return [`DecodeError::NotIntra`] and leave prediction intact.
+/// header. Output borrows the current picture in **coded order**. For
+/// playback use [`DisplayDecoder`] instead. Two reference buffers rotate on
+/// successful I/P pictures. B-pictures use a separate buffer on demand.
 /// Field pictures, field prediction and dual prime are unsupported.
 ///
 /// ```
@@ -158,11 +161,8 @@ impl IntraDecoder {
 ///         return Err(DecodeError::InvalidPicture);
 ///     };
 ///     let (coded, tail) = rest.split_at(unit.size);
-///     match decoder.decode(coded) {
-///         Ok(frame) => assert_eq!(frame.y.height(), frame.y.rows().count()),
-///         Err(DecodeError::NotIntra) => {} // B-picture
-///         Err(error) => return Err(error),
-///     }
+///     let frame = decoder.decode(coded)?;
+///     assert_eq!(frame.y.height(), frame.y.rows().count());
 ///     rest = tail;
 /// }
 /// # Ok(())
@@ -172,9 +172,11 @@ impl IntraDecoder {
 pub struct Decoder {
     parser: Parser,
     matrices: Matrices,
-    pixels: Vec<u8>,
+    latest: Vec<u8>,
     previous: Vec<u8>,
+    b_pixels: Vec<u8>,
     reference: Option<Sequence>,
+    have_previous: bool,
 }
 
 impl Decoder {
@@ -195,16 +197,23 @@ impl Decoder {
     /// An independent picture is needed before inter prediction can resume.
     pub fn discard_reference(&mut self) {
         self.reference = None;
+        self.have_previous = false;
     }
 
     /// Decode one complete access unit. A damaged reference picture never
     /// becomes available to subsequent predictions. A malformed header
     /// requires a new sequence header. No partial image is returned.
     pub fn decode(&mut self, data: &[u8]) -> Result<Frame<'_>, DecodeError> {
-        self.decode_picture(data, false)
+        let info = self.reconstruct(data, false)?;
+        let pixels = if info.picture.coding_type == 3 {
+            &self.b_pixels
+        } else {
+            &self.latest
+        };
+        Ok(info.frame(pixels))
     }
 
-    fn decode_picture(&mut self, data: &[u8], intra_only: bool) -> Result<Frame<'_>, DecodeError> {
+    fn reconstruct(&mut self, data: &[u8], intra_only: bool) -> Result<PictureInfo, DecodeError> {
         let unit = match self.parser.parse(data, true) {
             Step::Picture(u) if u.size == data.len() => u,
             _ => {
@@ -234,55 +243,75 @@ impl Decoder {
             }
             sections.next();
         }
-        // A repeated sequence header may precede a P-picture (§6.1.1.6).
-        // Never cross a sequence end, a format change or a failed reference.
-        let reference = self.reference.take().filter(|old| *old == seq);
         // A group must start with an I-frame. Even without a group a
         // sequence header cannot introduce a B-frame (§§6.1.1.6–7).
+        let is_b = pic.coding_type == 3;
         if (unit.gop.is_some() && pic.coding_type != 1)
-            || (pic.coding_type == 3 && data.starts_with(&[0, 0, 1, 0xb3]))
+            || (is_b && data.starts_with(&[0, 0, 1, 0xb3]))
         {
+            self.discard_reference();
             return Err(DecodeError::InvalidPicture);
         }
         let ended = data.ends_with(&[0, 0, 1, 0xb7]);
-        if pic.coding_type == 3 || (intra_only && pic.coding_type != 1) {
-            if !ended && !intra_only {
-                self.reference = reference;
-            }
+        let have_latest = self.reference == Some(seq);
+        let have_previous = have_latest && self.have_previous;
+        // A failed reference cannot feed later predictions. A failed
+        // B-picture, however, cannot poison the two completed references.
+        if !is_b || ended {
+            self.discard_reference();
+        }
+        if intra_only && pic.coding_type != 1 {
             return Err(DecodeError::NotIntra);
         }
         if pic.picture_structure != 3 {
             return Err(DecodeError::Unsupported);
         }
-        let width = usize::from(seq.width);
+        if is_b && seq.low_delay {
+            return Err(DecodeError::InvalidPicture);
+        }
+        let columns = usize::from(seq.width).div_ceil(16);
         let height = usize::from(seq.height);
-        let columns = width.div_ceil(16);
         let rows = if seq.progressive_sequence {
             height.div_ceil(16)
         } else {
             2 * height.div_ceil(32)
         };
-        // At most 45 × 36 macroblocks of 384 bytes per buffer. Swapping
-        // before writing keeps the input immutable throughout reconstruction.
+        // At most 45 × 36 macroblocks of 384 bytes per buffer. Decode an
+        // anchor into the *older* slot. Rotate only on success, so pending
+        // display of the newest picture survives errors and format changes.
         let luma = columns * rows * 256;
-        let bytes = luma + luma / 2;
-        let source = if pic.coding_type == 2 && reference.is_some() {
-            core::mem::swap(&mut self.pixels, &mut self.previous);
-            let (y, chroma) = self.previous.split_at(luma);
-            let (cb, cr) = chroma.split_at(luma / 4);
-            Some([y, cb, cr])
+        let (target, references) = if intra_only {
+            (&mut self.latest, [None, None])
+        } else if is_b {
+            if !have_latest {
+                return Err(DecodeError::MissingReference);
+            }
+            (
+                &mut self.b_pixels,
+                [
+                    have_previous.then(|| planes(&self.previous)),
+                    Some(planes(&self.latest)),
+                ],
+            )
         } else {
-            None
+            (
+                &mut self.previous,
+                [
+                    (pic.coding_type == 2 && have_latest).then(|| planes(&self.latest)),
+                    None,
+                ],
+            )
         };
-        self.pixels
-            .try_reserve_exact(bytes.saturating_sub(self.pixels.len()))
+        let bytes = luma + luma / 2;
+        target
+            .try_reserve_exact(bytes.saturating_sub(target.len()))
             .map_err(|_| DecodeError::Allocation)?;
-        self.pixels.resize(bytes, 0);
-        let (y, chroma) = self.pixels.split_at_mut(luma);
+        target.resize(bytes, 0);
+        let (y, chroma) = target.split_at_mut(luma);
         let (cb, cr) = chroma.split_at_mut(luma / 4);
         let mut surface = Surface {
             planes: [y, cb, cr],
-            reference: source,
+            references,
             matrices: &self.matrices,
             columns,
             next: 0,
@@ -297,32 +326,62 @@ impl Decoder {
         if surface.next != columns * rows {
             return Err(DecodeError::Coverage);
         }
-        if !ended && !intra_only {
-            self.reference = Some(seq);
+        if !intra_only && !is_b {
+            core::mem::swap(&mut self.latest, &mut self.previous);
+            if !ended {
+                // In an open GOP, leading B-pictures can still need the
+                // preceding group's final reference. A cut or closed group
+                // forbids using it, but backward-only prediction is valid
+                // from the new I-picture (§6.3.8).
+                self.have_previous =
+                    have_latest && !unit.gop.is_some_and(|g| g.closed || g.broken_link);
+                self.reference = Some(seq);
+            }
         }
-        let [y, cb, cr] = surface.planes;
-        Ok(Frame {
+        Ok(PictureInfo {
             sequence: seq,
             picture: pic,
+        })
+    }
+}
+
+// Storage layout for the 4:2:0 frames allocated above, including padding.
+fn planes(pixels: &[u8]) -> [&[u8]; 3] {
+    let chroma_size = pixels.len() / 6;
+    let (y, chroma) = pixels.split_at(4 * chroma_size);
+    let (cb, cr) = chroma.split_at(chroma_size);
+    [y, cb, cr]
+}
+
+struct PictureInfo {
+    sequence: Sequence,
+    picture: Picture,
+}
+
+impl PictureInfo {
+    fn frame(self, pixels: &[u8]) -> Frame<'_> {
+        let width = usize::from(self.sequence.width);
+        let height = usize::from(self.sequence.height);
+        let stride = width.next_multiple_of(16);
+        let [y, cb, cr] = planes(pixels);
+        let chroma = |data| Plane {
+            data,
+            stride: stride / 2,
+            width: width / 2,
+            height: height / 2,
+        };
+        Frame {
+            sequence: self.sequence,
+            picture: self.picture,
             y: Plane {
                 data: y,
-                stride: columns * 16,
+                stride,
                 width,
                 height,
             },
-            cb: Plane {
-                data: cb,
-                stride: columns * 8,
-                width: width / 2,
-                height: height / 2,
-            },
-            cr: Plane {
-                data: cr,
-                stride: columns * 8,
-                width: width / 2,
-                height: height / 2,
-            },
-        })
+            cb: chroma(cb),
+            cr: chroma(cr),
+        }
     }
 }
 
@@ -388,28 +447,44 @@ impl Matrices {
 
 struct Surface<'a> {
     planes: [&'a mut [u8]; 3],
-    reference: Option<[&'a [u8]; 3]>,
+    references: [Option<[&'a [u8]; 3]>; 2],
     matrices: &'a Matrices,
     columns: usize,
     next: usize,
 }
 
 impl Surface<'_> {
-    fn predict(&mut self, column: usize, row: usize, vector: [i32; 2]) -> Result<(), DecodeError> {
-        let reference = self.reference.ok_or(DecodeError::MissingReference)?;
-        motion::predict::<16>(
-            self.planes[0],
-            reference[0],
-            self.columns,
-            column,
-            row,
-            vector,
-        )?;
-        // 4:2:0 chroma vectors truncate toward zero before splitting
-        // into integer and half-sample offsets (§7.6.3.7).
-        let chroma = vector.map(|v| v / 2);
-        for (dst, src) in self.planes[1..].iter_mut().zip(&reference[1..]) {
-            motion::predict::<8>(dst, src, self.columns, column, row, chroma)?;
+    fn predict(
+        &mut self,
+        column: usize,
+        row: usize,
+        vectors: [[i32; 2]; 2],
+        directions: [bool; 2],
+    ) -> Result<(), DecodeError> {
+        // The second prediction is averaged with the first only after
+        // each has undergone its own half-pel rounding (§7.6.7.1).
+        for (i, active) in directions.into_iter().enumerate() {
+            if !active {
+                continue;
+            }
+            let reference = self.references[i].ok_or(DecodeError::MissingReference)?;
+            let average = i == 1 && directions[0];
+            let vector = vectors[i];
+            motion::predict::<16>(
+                self.planes[0],
+                reference[0],
+                self.columns,
+                column,
+                row,
+                vector,
+                average,
+            )?;
+            // 4:2:0 chroma vectors truncate toward zero before splitting
+            // into integer and half-sample offsets (§7.6.3.7).
+            let chroma = vector.map(|v| v / 2);
+            for (dst, src) in self.planes[1..].iter_mut().zip(&reference[1..]) {
+                motion::predict::<8>(dst, src, self.columns, column, row, chroma, average)?;
+            }
         }
         Ok(())
     }
@@ -426,7 +501,7 @@ impl Surface<'_> {
         let mut scale = transform::quantiser_scale(header.quantiser_scale_code, pic.q_scale_type);
         let initial_dc = [128i32 << pic.intra_dc_precision; 3];
         let mut dc = initial_dc;
-        let mut vector = [0; 2];
+        let mut vectors = [[0; 2]; 2];
         let mut column = vlc::address(&mut bits)? - 1;
         // The first increment locates this slice, never a run of skipped
         // macroblocks. Slices must exactly cover each row (§6.1.2).
@@ -434,11 +509,11 @@ impl Surface<'_> {
             return Err(DecodeError::Coverage);
         }
         loop {
-            let modes = vlc::modes(&mut bits, is_p)?;
+            let modes = vlc::modes(&mut bits, pic.coding_type)?;
             if header.intra_slice && !modes.intra {
                 return Err(DecodeError::InvalidPicture);
             }
-            if modes.forward && !pic.frame_pred_frame_dct {
+            if (modes.forward || modes.backward) && !pic.frame_pred_frame_dct {
                 match bits.read(2)? {
                     2 => {} // frame_motion_type = frame-based
                     0 => return Err(DecodeError::InvalidPicture),
@@ -455,19 +530,27 @@ impl Surface<'_> {
                 scale = transform::quantiser_scale(q, pic.q_scale_type);
             }
             let conceal = modes.intra && pic.concealment_motion_vectors;
-            vector = if modes.forward || conceal {
-                vlc::motion_vector(&mut bits, pic.f_code[0], vector)?
-            } else {
-                [0; 2]
-            };
+            // §7.6.3.4. Unused directions in a B macroblock keep their
+            // predictors. Intra without concealment resets both. P without
+            // forward motion implies a zero vector.
+            if (modes.intra && !conceal) || (is_p && !modes.forward && !modes.intra) {
+                vectors = [[0; 2]; 2];
+            }
+            if modes.forward || conceal {
+                vectors[0] = vlc::motion_vector(&mut bits, pic.f_code[0], vectors[0])?;
+            }
+            if modes.backward {
+                vectors[1] = vlc::motion_vector(&mut bits, pic.f_code[1], vectors[1])?;
+            }
             if conceal && bits.read(1)? != 1 {
                 return Err(DecodeError::InvalidPicture);
             }
+            let directions = [is_p || modes.forward, modes.backward];
             let pattern = if modes.intra {
                 0x3f
             } else {
                 dc = initial_dc;
-                self.predict(column, row, vector)?;
+                self.predict(column, row, vectors, directions)?;
                 if modes.pattern {
                     vlc::coded_pattern(&mut bits)?
                 } else {
@@ -494,15 +577,22 @@ impl Surface<'_> {
             }
             let skipped = vlc::address(&mut bits)? - 1;
             if skipped != 0 {
-                if !is_p || header.intra_slice || skipped >= self.columns - column {
+                if pic.coding_type == 1
+                    || (!is_p && modes.intra)
+                    || header.intra_slice
+                    || skipped >= self.columns - column
+                {
                     return Err(DecodeError::Coverage);
                 }
-                // §7.6.6.2. A skipped P macroblock has zero motion and
-                // no residual. The next coded block starts fresh predictors.
-                vector = [0; 2];
+                // §§7.6.6.2 and 7.6.6.4. Skipped P macroblocks use zero
+                // motion. In B-pictures repeat the previous directions
+                // and predictors. Neither carries residual data.
+                if is_p {
+                    vectors = [[0; 2]; 2];
+                }
                 dc = initial_dc;
                 for _ in 0..skipped {
-                    self.predict(column, row, vector)?;
+                    self.predict(column, row, vectors, directions)?;
                     self.next += 1;
                     column += 1;
                 }

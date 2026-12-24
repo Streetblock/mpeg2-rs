@@ -391,7 +391,46 @@ Der Median lag bei 1.256 bzw. 1.264 Bildern/s, der Spitzen-RSS bei
 Samples, dieselbe maximale Abweichung und dasselbe PSNR. Die kleine
 Zeitdifferenz liegt innerhalb üblicher Messschwankungen.
 
-### Vollständige Decoder mit gemischten Bildtypen
+### M5c mit I-, P- und B-Bildern
+
+Der [Decodertest](examples/video.rs) verwendet das bewegte SMPTE-Testbild
+aus M5b mit zwei erlaubten B-Bildern zwischen Referenzbildern. Der neue
+Strom mit 3.034.207 Bytes enthält 17 I-, 84 P- und 199 B-Bilder. Die erste
+GOP ist geschlossen, die übrigen 16 sind offen. Alle vier Decoder liefern
+300 Bilder. Der Rust-Kern nutzt `DisplayDecoder` samt abschließendem
+`drain()`. Die drei Prozesse je Decoder liefen in wechselnder Reihenfolge
+auf CPU 6 mit je sieben Zeitmessungen. Die Tabelle zeigt wie in M5b den
+Median der drei Ergebnisse.
+
+| Decoder | Bilder/s | Größte absolute Abweichung | PSNR | Prozess-RSS, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| libav über GstHarness | 8.534 | 0 | Referenz | 58.964 |
+| mpeg2, Rust-Kern | 6.545 | 2 | 72,24 dB | 14.060 |
+| filmcraft-mpeg2v | 2.643 | 2 | 72,24 dB | 14.108 |
+| oxideav-mpeg12video | 1.848 | 2 | 72,90 dB | 15.256 |
+
+Die CPU-Auslastung lag bei 99 bis 100 % eines logischen Prozessors.
+Der Rust-Kern wich bei 0,39 % der 45.619.200 sichtbaren Samplewerte
+von libav ab. Im separaten Zeitlauf lagen Median und 95. Perzentil für
+`Decoder::decode` bei 239/311 µs für I-, 162/211 µs für P- und 142/183 µs
+für B-Bilder. Die Werte messen die Rekonstruktion in Codierreihenfolge.
+Die Präsentation verzögert zusätzlich ein Referenzbild. Bei 352 × 288
+belegen die drei Bildpuffer zusammen 456.192 Samplebytes.
+
+Auf dem unveränderten I/P-Strom aus M5b lieferte der alte Kern 6.276
+Bilder/s und der neue mit Umsortierung 6.237 Bilder/s. Die Differenz
+von 0,6 % liegt im Bereich der Messschwankungen. Der Spitzen-RSS lag
+bei 14.120 bzw. 14.064 KiB. Anzahl der abweichenden Werte, Maximum und
+PSNR blieben gleich.
+
+Ein separater Test mit Transportstrom B (720 × 576) vergleicht die
+Rust-Pipeline aus Demuxer, Parser und Decoder mit den drei
+GStreamer-Referenzelementen. Beide gaben 750 Bilder aus, darunter
+499 B-Bilder. Die größte Abweichung betrug zwei Stufen für Y und
+je eine für Cb und Cr. Das PSNR über alle 466.560.000 Werte lag bei
+74,09 dB. Diese Ergebnisse gelten für die erzeugten Testströme.
+
+### Frühere Vergleichsmessung mit Teststrom A (nur I-Bilder)
 
 [Decodertest](examples/video.rs) für A mit vorab getrennten identischen
 Bildeinheiten, je einem Thread und fünf Läufen ohne Dateizugriff oder
@@ -414,7 +453,8 @@ Profile, Halbbilder und Mehrkernbetrieb sind eigene Messungen nötig.
 
 Im Projektstamm unter Linux mit Rust, GStreamer samt Entwicklungsdateien,
 GstCheck, libav, den üblichen GStreamer-Plugins und Python mit PyGObject.
-Die folgenden Befehle verwenden CPU 2 und für M5a und M5b CPU 6. Die generierten Daten bleiben im
+Die folgenden Befehle verwenden CPU 2 und für M5a bis M5c CPU 6.
+Die generierten Daten bleiben im
 angezeigten temporären Verzeichnis. Andere Encoder-Versionen können
 abweichende Bitströme erzeugen.
 
@@ -466,18 +506,22 @@ for decoder in mpeg2 avdec filmcraft oxideav; do
     "$decoder" "$work/intra.m2v" "$work/intra.yuv" 7
 done
 
-gst-launch-1.0 -q videotestsrc num-buffers=300 pattern=smpte horizontal-speed=3 ! \
-  video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
-  avenc_mpeg2video bitrate=2000000 max-bframes=0 gop-size=20 ! \
-  filesink location="$work/ip.m2v"
-gst-launch-1.0 -q filesrc location="$work/ip.m2v" ! mpegvideoparse ! \
-  avdec_mpeg2video max-threads=1 ! video/x-raw,format=I420 ! \
-  filesink location="$work/ip.yuv"
-for order in 'mpeg2 avdec filmcraft oxideav' 'avdec oxideav mpeg2 filmcraft' \
-             'filmcraft mpeg2 oxideav avdec'; do
-  for decoder in $order; do
-    /usr/bin/time -f 'peak_rss_kib=%M cpu=%P' taskset -c 6 "$bin/examples/video" \
-      "$decoder" "$work/ip.m2v" "$work/ip.yuv" 7
+for label in ip ipb; do
+  bframes=0
+  if test "$label" = ipb; then bframes=2; fi
+  gst-launch-1.0 -q videotestsrc num-buffers=300 pattern=smpte horizontal-speed=3 ! \
+    video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
+    avenc_mpeg2video bitrate=2000000 max-bframes="$bframes" gop-size=20 ! \
+    filesink location="$work/$label.m2v"
+  gst-launch-1.0 -q filesrc location="$work/$label.m2v" ! mpegvideoparse ! \
+    avdec_mpeg2video max-threads=1 ! video/x-raw,format=I420 ! \
+    filesink location="$work/$label.yuv"
+  for order in 'mpeg2 avdec filmcraft oxideav' 'avdec oxideav mpeg2 filmcraft' \
+               'filmcraft mpeg2 oxideav avdec'; do
+    for decoder in $order; do
+      /usr/bin/time -f 'peak_rss_kib=%M cpu=%P' taskset -c 6 "$bin/examples/video" \
+        "$decoder" "$work/$label.m2v" "$work/$label.yuv" 7
+    done
   done
 done
 ```

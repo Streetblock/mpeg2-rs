@@ -1,4 +1,4 @@
-//! I- and P-picture variable-length codes (ITU-T H.262, Annex B).
+//! I-, P- and B-picture variable-length codes (ITU-T H.262, Annex B).
 use super::{Bits, DecodeError};
 
 // Short codes, including EOB, may end exactly at the slice boundary. The
@@ -53,38 +53,61 @@ pub(super) struct Modes {
     pub intra: bool,
     pub quant: bool,
     pub forward: bool,
+    pub backward: bool,
     pub pattern: bool,
 }
 
-// Tables B.2 and B.3. Flags follow the column order in Annex B, omitting
-// backward motion and scalable modes, which are always zero here.
-pub(super) fn modes(bits: &mut Bits<'_>, is_p: bool) -> Result<Modes, DecodeError> {
-    let (width, quant, forward, pattern, intra) = if is_p {
-        match look(bits, 6)? {
-            32.. => (1, false, true, true, false),
-            16.. => (2, false, false, true, false),
-            8.. => (3, false, true, false, false),
-            6.. => (5, false, false, false, true),
-            4.. => (5, true, true, true, false),
-            2.. => (5, true, false, true, false),
-            1 => (6, true, false, false, true),
-            _ if bits.remaining() < 6 => return Err(DecodeError::Truncated),
-            _ => return Err(DecodeError::InvalidVlc),
-        }
-    } else {
-        match look(bits, 2)? {
-            2.. => (1, false, false, false, true),
-            1 => (2, true, false, false, true),
+// Tables B.2–B.4. The five flags are the non-scalable columns of
+// macroblock_type. Short prefixes occupy all their six-bit suffixes.
+pub(super) fn modes(bits: &mut Bits<'_>, coding_type: u8) -> Result<Modes, DecodeError> {
+    const QUANT: u8 = 16;
+    const FORWARD: u8 = 8;
+    const BACKWARD: u8 = 4;
+    const PATTERN: u8 = 2;
+    const INTRA: u8 = 1;
+
+    let (width, flags) = match coding_type {
+        1 => match look(bits, 2)? {
+            2.. => (1, INTRA),
+            1 => (2, QUANT | INTRA),
             _ if bits.remaining() < 2 => return Err(DecodeError::Truncated),
             _ => return Err(DecodeError::InvalidVlc),
-        }
+        },
+        2 => match look(bits, 6)? {
+            32.. => (1, FORWARD | PATTERN),
+            16.. => (2, PATTERN),
+            8.. => (3, FORWARD),
+            6.. => (5, INTRA),
+            4.. => (5, QUANT | FORWARD | PATTERN),
+            2.. => (5, QUANT | PATTERN),
+            1 => (6, QUANT | INTRA),
+            _ if bits.remaining() < 6 => return Err(DecodeError::Truncated),
+            _ => return Err(DecodeError::InvalidVlc),
+        },
+        3 => match look(bits, 6)? {
+            48.. => (2, FORWARD | BACKWARD | PATTERN),
+            32.. => (2, FORWARD | BACKWARD),
+            24.. => (3, BACKWARD | PATTERN),
+            16.. => (3, BACKWARD),
+            12.. => (4, FORWARD | PATTERN),
+            8.. => (4, FORWARD),
+            6.. => (5, INTRA),
+            4.. => (5, QUANT | FORWARD | BACKWARD | PATTERN),
+            3 => (6, QUANT | FORWARD | PATTERN),
+            2 => (6, QUANT | BACKWARD | PATTERN),
+            1 => (6, QUANT | INTRA),
+            _ if bits.remaining() < 6 => return Err(DecodeError::Truncated),
+            _ => return Err(DecodeError::InvalidVlc),
+        },
+        _ => return Err(DecodeError::InvalidPicture),
     };
     bits.skip(width)?;
     Ok(Modes {
-        intra,
-        quant,
-        forward,
-        pattern,
+        intra: flags & INTRA != 0,
+        quant: flags & QUANT != 0,
+        forward: flags & FORWARD != 0,
+        backward: flags & BACKWARD != 0,
+        pattern: flags & PATTERN != 0,
     })
 }
 
@@ -413,24 +436,61 @@ mod tests {
 
     #[test]
     fn macroblock_modes_and_unassigned_prefixes() {
-        for (is_p, code, width, flags) in [
-            (false, 1, 1, [true, false, false, false]),
-            (false, 1, 2, [true, true, false, false]),
-            (true, 1, 1, [false, false, true, true]),
-            (true, 1, 2, [false, false, false, true]),
-            (true, 1, 3, [false, false, true, false]),
-            (true, 3, 5, [true, false, false, false]),
-            (true, 2, 5, [false, true, true, true]),
-            (true, 1, 5, [false, true, false, true]),
-            (true, 1, 6, [true, true, false, false]),
+        for (coding_type, code, width, flags) in [
+            (1, 1, 1, [true, false, false, false]),
+            (1, 1, 2, [true, true, false, false]),
+            (2, 1, 1, [false, false, true, true]),
+            (2, 1, 2, [false, false, false, true]),
+            (2, 1, 3, [false, false, true, false]),
+            (2, 3, 5, [true, false, false, false]),
+            (2, 2, 5, [false, true, true, true]),
+            (2, 1, 5, [false, true, false, true]),
+            (2, 1, 6, [true, true, false, false]),
         ] {
-            let parse = |b: &mut Bits<'_>| modes(b, is_p);
+            let parse = |b: &mut Bits<'_>| modes(b, coding_type);
             let m = exact(code, width, parse).unwrap();
+            assert!(!m.backward);
             assert_eq!([m.intra, m.quant, m.forward, m.pattern], flags);
             assert_eq!(exact(code >> 1, width - 1, parse), Err(Truncated));
         }
-        assert_eq!(exact(0, 2, |b| modes(b, false)), Err(InvalidVlc));
-        assert_eq!(exact(0, 6, |b| modes(b, true)), Err(InvalidVlc));
+        assert_eq!(exact(0, 2, |b| modes(b, 1)), Err(InvalidVlc));
+        assert_eq!(exact(0, 6, |b| modes(b, 2)), Err(InvalidVlc));
+        assert_eq!(
+            exact(1, 1, |b| modes(b, 4)),
+            Err(DecodeError::InvalidPicture)
+        );
+    }
+
+    #[test]
+    fn b_macroblock_types_consume_only_their_own_prefix() {
+        let parse = |b: &mut Bits<'_>| modes(b, 3);
+        // Table B.4 column order: quant, forward, backward, pattern, intra.
+        for (word, width, flags) in [
+            (0b10, 2, [false, true, true, false, false]),
+            (0b11, 2, [false, true, true, true, false]),
+            (0b010, 3, [false, false, true, false, false]),
+            (0b011, 3, [false, false, true, true, false]),
+            (0b0010, 4, [false, true, false, false, false]),
+            (0b0011, 4, [false, true, false, true, false]),
+            (0b00011, 5, [false, false, false, false, true]),
+            (0b00010, 5, [true, true, true, true, false]),
+            (0b000011, 6, [true, true, false, true, false]),
+            (0b000010, 6, [true, false, true, true, false]),
+            (0b000001, 6, [true, false, false, false, true]),
+        ] {
+            let m = exact(word, width, parse).unwrap();
+            assert_eq!([m.quant, m.forward, m.backward, m.pattern, m.intra], flags);
+            for n in 0..width {
+                assert_eq!(exact(word >> (width - n), n, parse), Err(Truncated));
+            }
+            for suffix in 0..(1 << (6 - width)) {
+                let bytes = [((word << (6 - width) | suffix) << 2) as u8];
+                let mut bits = Bits::new(&bytes);
+                assert_eq!(parse(&mut bits), Ok(m));
+                assert_eq!(bits.remaining(), 8 - usize::from(width));
+            }
+        }
+        assert_eq!(exact(0, 6, parse), Err(InvalidVlc));
     }
 
     #[test]
