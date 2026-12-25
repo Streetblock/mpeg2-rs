@@ -1,4 +1,4 @@
-"""Benchmark complete SD playback on Linux, using only generated video.
+"""Benchmark complete SD playback on Linux with generated or local raw video.
 
 From the checkout after building the release plugin:
 GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c 6 /usr/bin/python3 benchmarks/playback.py
@@ -20,6 +20,7 @@ from gi.repository import Gst
 
 Gst.init(None)
 FRAMES = 750
+I420_BYTES = 720 * 576 * 3 // 2
 PERIOD = Gst.SECOND // 25
 RAW = "video/x-raw,format=I420,width=720,height=576,framerate=25/1"
 FRONT = "rsmpeg2tsdemux ! rsmpeg2videoparse ! "
@@ -40,12 +41,18 @@ def wait_eos(pipe):
         raise RuntimeError(msg.parse_error())
 
 
-def generate(work, pattern):
+def generate(work, pattern, raw=None):
+    if raw is None:
+        source = ["videotestsrc", f"num-buffers={FRAMES}", f"pattern={pattern}", "motion=sweep"]
+    else:
+        # Keep the same encoder, timestamps and measured pipeline for both sources.
+        source = ["filesrc", f"location={raw.resolve()}", f"blocksize={I420_BYTES}",
+                  f"num-buffers={FRAMES}", "!", "rawvideoparse", "format=i420",
+                  "width=720", "height=576", "framerate=25/1"]
     # Some encoders stamp pictures in coded order. Use temporal_reference
     # within each GOP (H.262 §6.3.9), as in gstreamer/tests/reference.rs.
     subprocess.run([
-        "gst-launch-1.0", "-q", "videotestsrc", f"num-buffers={FRAMES}",
-        f"pattern={pattern}", "motion=sweep", "!", RAW, "!", "avenc_mpeg2video",
+        "gst-launch-1.0", "-q", *source, "!", RAW, "!", "avenc_mpeg2video",
         "bitrate=5000000", "max-bframes=2", "gop-size=12", "!", "mpegvideoparse",
         "!", "multifilesink", "location=au-%04d.m2v",
     ], cwd=work, check=True, timeout=60)
@@ -197,9 +204,15 @@ def main():
     parser.add_argument("--rounds", default=12, type=int, help="runs per variant (multiple of six)")
     parser.add_argument("--compare", type=Path, metavar="BASELINE_SO",
                         help="compare two builds of the Rust plugin on identical input")
+    parser.add_argument("--i420", type=Path, action="append", metavar="FILE",
+                        help="use the first 750 frames of local 720x576 I420 at 25 fps "
+                             "instead of generated patterns (repeatable)")
     args = parser.parse_args()
     if args.rounds <= 0 or args.rounds % 6:
         parser.error("--rounds must be a positive multiple of six")
+    for raw in args.i420 or []:
+        if not raw.is_file() or raw.stat().st_size < FRAMES * I420_BYTES:
+            parser.error(f"{raw} must contain at least {FRAMES} complete 720x576 I420 frames")
     decoder = Gst.ElementFactory.find("rsmpeg2videodec")
     if decoder is None:
         parser.error("build gst-plugin-mpeg2rs and point GST_PLUGIN_PATH_1_0 at its directory")
@@ -210,9 +223,12 @@ def main():
         print("Baseline", baseline)
         if candidate.samefile(baseline):
             parser.error("baseline and current plugin must be different files")
-    for pattern in ("ball", "smpte"):
+    inputs = [("local", raw) for raw in args.i420 or []] or [("ball", None), ("smpte", None)]
+    for pattern, raw in inputs:
+        if raw is not None:
+            print("Input", raw, flush=True)
         with tempfile.TemporaryDirectory() as work:
-            path = generate(Path(work), pattern)
+            path = generate(Path(work), pattern, raw)
             if args.compare:
                 compare(path, args.rounds, baseline, candidate)
             else:

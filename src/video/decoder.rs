@@ -813,6 +813,25 @@ impl Surface<'_> {
         vectors: [[i32; 2]; 2],
         directions: [bool; 2],
     ) -> Result<(), DecodeError> {
+        // Two co-located predictions need one rounded average and no
+        // intermediate write of the forward reference (H.262 §7.6.7.1).
+        if directions == [true, true] && vectors == [[0; 2]; 2] {
+            let [Some(a), Some(b)] = self.references else {
+                return Err(DecodeError::MissingReference);
+            };
+            motion::stationary_pair::<16>(self.planes[0], a[0], b[0], self.columns, column, row)?;
+            for i in 1..=2 {
+                motion::stationary_pair::<8>(
+                    self.planes[i],
+                    a[i],
+                    b[i],
+                    self.columns,
+                    column,
+                    row,
+                )?;
+            }
+            return Ok(());
+        }
         // The second prediction is averaged with the first only after
         // each has undergone its own half-pel rounding (§7.6.7.1).
         for (i, active) in directions.into_iter().enumerate() {

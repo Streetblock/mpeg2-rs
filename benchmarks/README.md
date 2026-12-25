@@ -950,6 +950,110 @@ Millionen Blöcke blieb innerhalb der Genauigkeitsgrenzen. Gegenüber
 Elementarströmen bytegleich. Für die beiden TS-Motive stimmten außerdem
 alle 1.500 PTS und SHA-256-Prüfsummen überein.
 
+#### Bewegungskompensation und Filmsequenzen
+
+Für den Vergleich mit `14a87ee` kamen zwei lokale Filmausschnitte ohne
+Ton zu den Testbildern hinzu. Für jedes Motiv liefen 750 Bilder bei
+25 Hz in I420 mit 720 × 576 Pixeln durch denselben MPEG-2-Encoder
+mit 5 Mbit/s Zielrate und dieselbe TS-Pipeline. Jeder Filmstrom enthält
+63 I-, 188 P- und 499 B-Bilder.
+
+| Film und Quelle | Ausschnitt vor der Umwandlung | TS-Bytes |
+| --- | --- | ---: |
+| [Big Buck Bunny](https://peach.blender.org/about/), © 2008 Blender Foundation | [DASH](https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd), `bbb_30fps_1024x576_2500k`, Segmente 75–82 ab 4:56 | 18.088.796 |
+| [Tears of Steel](https://mango.blender.org/about/), © 2012 Blender Foundation | [DASH](https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.mpd), `video_eng=2200000`, Zeitwerte 74.400–91.200 in Schritten von 2.400 ab 2:04 | 11.790.420 |
+
+Beide Filme stehen unter [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+Wir haben nur die Videospuren lokal zusammengesetzt, die Bildrate und
+Größe angepasst und jeweils die ersten 30 Sekunden des Ausschnitts neu
+codiert. Das Skript lädt keine Medien herunter. Die Filmdateien und ihre
+Umwandlungen bleiben außerhalb des Repositories und der CI.
+
+Die Profile zeigen, wie stark das Motiv den Aufwand verschiebt. In
+`14a87ee` entfielen auf die Bewegungskompensation einschließlich der
+Vektoren beim Ball 29,9 % der CPU-Stichproben, bei Big Buck Bunny
+12,0 % und bei Tears of Steel 17,6 %. Inverse Quantisierung und IDCT
+belegten bei den Filmen 42,8 % und 38,7 %. Die Anteile stammen aus
+getrennten Profilen auf CPU 2 mit je einem Warmlauf und anschließend
+40 Durchläufen beim Ball bzw. 17 je Film. Nach der Optimierung der
+Bewegungskompensation entfielen auf sie bei den Filmen 10,0 % bzw.
+13,6 %, auf inverse Quantisierung und IDCT 43,1 % bzw. 41,1 %.
+Die Anteile dienen der Orientierung. Der Durchsatzvergleich folgt
+separat ohne Profiler.
+
+Ein separater Lauf von `14a87ee` zählte die Blöcke unmittelbar vor der
+inversen Quantisierung, nach dem direkten Füllen ganzzahliger DC-Blöcke.
+Die Filme erfordern pro Bild etwa fünf- bis siebenmal so viele IDCTs wie
+SMPTE. Die letzte Spalte zählt die Inter-Blöcke mit höchstens vier
+Koeffizienten ungleich null vor der Rückquantisierung. Gerade diese
+dünn besetzten Blöcke lohnen sich für die nächste Untersuchung.
+
+| Motiv | Intra-Blöcke mit IDCT | Inter-Blöcke mit IDCT | IDCTs pro Bild | Inter mit höchstens vier Werten |
+| --- | ---: | ---: | ---: | ---: |
+| Ball | 17.891 | 103.498 | 162 | 23,3 % |
+| SMPTE | 140.606 | 226.282 | 489 | 5,5 % |
+| Big Buck Bunny | 712.626 | 1.809.893 | 3.363 | 63,8 % |
+| Tears of Steel | 486.995 | 1.336.846 | 2.432 | 64,0 % |
+
+Der Filter wählt die Interpolation einmal pro Block. Für diagonale
+Halbpixelpositionen verwendet er die ungerundeten horizontalen Summen
+der vorigen Zeile erneut. Bei zwei Nullvektoren in einem bidirektional
+vorhergesagten Frame-Makroblock mittelt er beide Referenzen direkt.
+Bei Halbpel-Vektoren rundet er weiterhin jede Prädiktion einzeln vor
+der Mittelung. Die Tests vergleichen alle vier Positionen für 8 und 16
+Pixel breite Blöcke mit einer pixelweisen Referenz, einschließlich
+Halbbildern, versetzten Puffern und abweichenden Zeilenabständen.
+
+Bei wechselnder Auslastung ergab der erste Vergleich mit `14a87ee`
+für Big Buck Bunny +2,07 % und für Tears of Steel +2,13 % Durchsatz.
+Beim Ball lag die MAD bei 10,27 Prozentpunkten. Die Wiederholung mit
+je zwölf Messpaaren auf CPU 2 lief bei durchschnittlich 12,4 %
+CPU-Auslastung während der Filmmessung und 18,9 % bei den Testbildern.
+Die Tabelle zeigt die Mediane der Builds und die pro Messpaar
+berechneten Änderungen mit MAD in Prozentpunkten. Die Unterschiede
+bei den Testbildern lagen in dieser Serie innerhalb der Streuung.
+
+| Motiv | Bilder/s vorher → nachher | Durchsatz | µs CPU/Bild vorher → nachher | CPU-Zeit pro Bild | Spitzen-RSS in KiB vorher → nachher |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ball | 5.950 → 6.045 | +1,42 % (1,69) | 167,81 → 165,39 | −1,40 % (1,64) | 41.190 → 41.182 |
+| SMPTE | 2.498 → 2.486 | +0,04 % (1,42) | 400,22 → 402,00 | −0,03 % (1,41) | 41.380 → 41.284 |
+| Big Buck Bunny | 1.000 → 1.020 | +2,06 % (0,21) | 999,62 → 979,98 | −2,04 % (0,22) | 41.624 → 41.592 |
+| Tears of Steel | 1.281 → 1.308 | +2,33 % (0,30) | 780,20 → 764,14 | −2,26 % (0,26) | 41.324 → 41.278 |
+
+Eine weitere Serie mit `--rounds 24` nur für die Testbilder bei
+durchschnittlich 9,8 % CPU-Auslastung ergab beim Ball +2,11 % Durchsatz
+(MAD 1,22 Prozentpunkte) und bei SMPTE +1,20 % (0,28).
+
+Ein separater Vergleich mit je zwölf Durchläufen pro Kette und Film
+auf CPU 2 zeigte einen größeren Abstand zu libav als bei den beiden
+Testbildern. Alle drei Varianten lieferten dieselben PTS. Die Spalte
+„Hybrid“ verwendet unseren Demuxer und Parser mit `avdec_mpeg2video`,
+die Referenz verwendet davor `tsdemux` und `mpegvideoparse`. Der
+libav-Decoder lief jeweils mit einem Thread.
+
+| Film | Rust, Bilder/s | Hybrid, Bilder/s | Referenz, Bilder/s | Rust relativ zur Referenz (MAD in Prozentpunkten) | Spitzen-RSS Rust / Referenz in KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 1.021 | 1.889 | 1.872 | −45,43 % (0,39) | 41.606 / 79.814 |
+| Tears of Steel | 1.304 | 2.345 | 2.325 | −43,98 % (0,22) | 41.286 / 79.508 |
+
+Die Hybridkette erreicht bei beiden Filmen den Durchsatz der Referenz.
+Der größte Abstand entsteht demnach bei der Videodecodierung einschließlich
+der Übergabe der Rohbilder. Der Spitzen-RSS umfasst den gesamten Prozess
+einschließlich der geladenen Bibliotheken. Zwei Ausschnitte in SD erlauben
+keine allgemeine Aussage über anderes Material oder andere CPUs.
+
+Die Rohbilder der acht MPEG-1/2-Elementarströme waren gegenüber
+`14a87ee` bytegleich (3.810 Bilder). Auch alle 3.000 Zeitstempel und
+Bildprüfsummen aus den vier TS-Strömen stimmten zwischen den beiden
+Rust-Builds überein. Ein separater Vergleich mit libav auf denselben
+Film-Elementarströmen ergab folgende absolute Abweichungen für die
+8-Bit-Samples in Anzeigereihenfolge.
+
+| Film | Maximum Y / Cb / Cr | Mittlerer absoluter Fehler Y / Cb / Cr |
+| --- | ---: | ---: |
+| Big Buck Bunny | 3 / 3 / 2 | 0,017030 / 0,015631 / 0,014627 |
+| Tears of Steel | 3 / 2 / 2 | 0,011692 / 0,011447 / 0,011082 |
+
 #### Vergleich wiederholen
 
 Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
@@ -957,7 +1061,9 @@ Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
 eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
 zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
 Die Messläufe gehen wie oben direkt an `fakesink`. Die Befehle vergleichen
-den aktuellen Arbeitsstand mit `fcec5c0`. Für den Bitleser-Vergleich
+den aktuellen Arbeitsstand mit `14a87ee`. Für den IDCT-Vergleich im
+Checkout von `14a87ee` die Basis `base=fcec5c0` und für die zweite Serie
+`--rounds 24` wählen. Für den Bitleser-Vergleich
 im Checkout von `fcec5c0` die Basis `base=cf7f183` wählen, für den
 AC-Vergleich bei `cf7f183` die Basis `base=ed88749`. Für den ersten
 Vergleich mit M5o im Checkout von `ed88749` die Werte `base=c85d21c`
@@ -965,7 +1071,7 @@ und `cpu=6` setzen. Die früheren Messungen liefen mit `--rounds 12`.
 
 ```sh
 work=$(mktemp -d)
-base=fcec5c0
+base=14a87ee
 cpu=2
 mkdir "$work/base"
 git archive "$base" | tar -x -C "$work/base"
@@ -973,8 +1079,35 @@ export CARGO_PROFILE_RELEASE_DEBUG=1
 cargo build --locked --release -p gst-plugin-mpeg2rs --manifest-path "$work/base/Cargo.toml" --target-dir "$work/base/target"
 cargo build --locked --release -p gst-plugin-mpeg2rs --target-dir target
 GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c "$cpu" /usr/bin/python3 benchmarks/playback.py \
-  --compare "$work/base/target/release/libgstmpeg2rs.so" --rounds 24
+  --compare "$work/base/target/release/libgstmpeg2rs.so" --rounds 12
 ```
+
+Ohne Eingabedateien erzeugt der Test Ball und SMPTE. Für eigene
+Sequenzen lässt sich `--i420 DATEI` mehrfach angeben. Benötigt werden
+`rawvideoparse` und pro Datei mindestens 750 vollständige Bilder ohne
+Header oder Zeilenpadding (466.560.000 Bytes). Für die Filmmessung
+haben wir die jeweilige Initialisierung und die acht Videosegmente in
+Reihenfolge zu den lokalen Dateien `$work/bbb.mp4` und `$work/steel.mp4`
+zusammengefügt. Mit `skip-to-first` entsteht bei einem späten ersten
+Zeitstempel kein künstlicher Vorlauf.
+Die Skalierung verwendet eine 16:9-Bildfläche mit nichtquadratischen
+Pixeln. I420 enthält selbst keine Metadaten zum Seitenverhältnis.
+
+```sh
+for film in bbb steel; do
+  gst-launch-1.0 -q filesrc location="$work/$film.mp4" ! qtdemux ! h264parse ! \
+    avdec_h264 max-threads=2 ! videorate skip-to-first=true max-closing-segment-duplication-duration=0 ! \
+    videoscale ! video/x-raw,format=I420,framerate=25/1,width=720,height=576,pixel-aspect-ratio=64/45 ! \
+    filesink location="$work/$film.i420"
+done
+GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c "$cpu" /usr/bin/python3 benchmarks/playback.py \
+  --i420 "$work/bbb.i420" --i420 "$work/steel.i420" \
+  --compare "$work/base/target/release/libgstmpeg2rs.so" --rounds 12
+```
+
+Ohne `--compare` vergleicht dasselbe Skript die drei Wiedergabeketten
+mit der Rust- und der libav-Decodierung. Die Umwandlung und die
+MPEG-2-Codierung erfolgen jeweils vor der Messung.
 
 Für ein separates CPU-Profil mit `libprofiler.so.0` kann man den
 Generator und die Pipeline aus demselben Skript verwenden. Die Profile

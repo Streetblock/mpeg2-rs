@@ -178,6 +178,32 @@ impl FieldBlock {
     }
 }
 
+pub(super) fn stationary_pair<const N: usize>(
+    dst: &mut [u8],
+    forward: &[u8],
+    backward: &[u8],
+    columns: usize,
+    column: usize,
+    row: usize,
+) -> Result<(), DecodeError> {
+    // All three planes have the same padded macroblock grid. Index
+    // N-byte groups so each lookup covers a complete block row.
+    let dst = dst.as_chunks_mut::<N>().0;
+    let forward = forward.as_chunks::<N>().0;
+    let backward = backward.as_chunks::<N>().0;
+    let start = row * N * columns + column;
+    for y in 0..N {
+        let i = start + y * columns;
+        let a = forward.get(i).ok_or(DecodeError::InvalidPicture)?;
+        let b = backward.get(i).ok_or(DecodeError::InvalidPicture)?;
+        let out = &mut dst[i];
+        for x in 0..N {
+            out[x] = mean(a[x], b[x]);
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn mean(a: u8, b: u8) -> u8 {
     ((u16::from(a) + u16::from(b) + 1) >> 1) as u8
@@ -192,6 +218,7 @@ fn write<const AVERAGE: bool>(target: &mut u8, prediction: u8) {
     };
 }
 
+#[inline(always)]
 fn render<const N: usize, const AVERAGE: bool, const HALF: bool>(
     output: &mut [u8],
     input: &[u8],
@@ -201,39 +228,62 @@ fn render<const N: usize, const AVERAGE: bool, const HALF: bool>(
     hy: usize,
 ) {
     let lines = if HALF { N / 2 } else { N };
-    for line in 0..lines {
-        let start = line * stride;
-        let target = &mut output[line * pitch..line * pitch + N];
-        let a = &input[start..start + N + hx];
-        match (hx, hy) {
-            (0, 0) if !AVERAGE => target.copy_from_slice(a),
-            (0, 0) => {
-                for i in 0..N {
-                    target[i] = mean(target[i], a[i]);
+    // The target is a padded plane, a field or a packed scratch block.
+    // All three advance by a whole number of N-byte groups per line.
+    debug_assert!(pitch.is_multiple_of(N));
+    let output = output.as_chunks_mut::<N>().0;
+    let pitch = pitch / N;
+    match (hx, hy) {
+        (0, 0) => {
+            debug_assert!(stride.is_multiple_of(N));
+            let src = input.as_chunks::<N>().0;
+            for y in 0..lines {
+                let src = &src[y * (stride / N)];
+                let dst = &mut output[y * pitch];
+                if AVERAGE {
+                    for i in 0..N {
+                        dst[i] = mean(dst[i], src[i]);
+                    }
+                } else {
+                    dst.copy_from_slice(src);
                 }
             }
-            (1, 1) => {
-                let b = &input[start + stride..start + stride + N + 1];
+        }
+        (1, 1) => {
+            // Adjacent output lines share a source line. Retain the
+            // unrounded horizontal sums so there is only one rounding
+            // per four-sample interpolation, before any second prediction.
+            let sums = |start: usize| {
+                let row = &input[start..start + N + 1];
+                core::array::from_fn::<_, N, _>(|x| u16::from(row[x]) + u16::from(row[x + 1]))
+            };
+            let mut top = sums(0);
+            for y in 0..lines {
+                let bottom = sums((y + 1) * stride);
+                let dst = &mut output[y * pitch];
                 for i in 0..N {
-                    let sum = u16::from(a[i])
-                        + u16::from(a[i + 1])
-                        + u16::from(b[i])
-                        + u16::from(b[i + 1]);
-                    // Round the four-sample interpolation before combining
-                    // the two independently reconstructed predictions.
-                    write::<AVERAGE>(&mut target[i], ((sum + 2) >> 2) as u8);
+                    write::<AVERAGE>(&mut dst[i], ((top[i] + bottom[i] + 2) >> 2) as u8);
                 }
+                top = bottom;
             }
-            _ => {
-                let offset = start + hx + hy * stride;
-                let b = &input[offset..offset + N];
+        }
+        _ => {
+            let offset = hx + hy * stride;
+            for y in 0..lines {
+                let start = y * stride;
+                let a = &input[start..start + N];
+                let b = &input[start + offset..start + offset + N];
+                let dst = &mut output[y * pitch];
                 for i in 0..N {
-                    write::<AVERAGE>(&mut target[i], mean(a[i], b[i]));
+                    write::<AVERAGE>(&mut dst[i], mean(a[i], b[i]));
                 }
             }
         }
     }
 }
+
+#[cfg(test)]
+mod exact;
 
 #[cfg(test)]
 mod tests {
