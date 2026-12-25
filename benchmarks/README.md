@@ -743,9 +743,58 @@ folgende Werte auf CPU 6.
 | SMPTE | 2.342 | 2.660 | 2.637 | −11,3 % (0,3) |
 
 Der eigene Demuxer und Parser erreichen mit libav bei beiden Motiven
-mindestens den Durchsatz der Referenz. Der nächste Ansatzpunkt für
-SMPTE ist die Decodierung der AC-Koeffizienten. Die beiden synthetischen
-Motive erlauben keine allgemeine Aussage über Spielfilme oder Live-TV.
+mindestens den Durchsatz der Referenz. Die beiden synthetischen Motive
+erlauben keine allgemeine Aussage über Spielfilme oder Live-TV.
+
+#### AC-Koeffizienten und VLC-Tabellen
+
+Ausgangspunkt ist `ed88749` mit der optimierten Bitvorschau und
+Bewegungskompensation. Die Tabellen B.14 und B.15 liefern nun die
+Codelänge, die Anzahl vorangehender Nullen und den Koeffizienten mit
+Vorzeichen in einem Zugriff.
+Die ersten elf Bits reichen für kurze Codes mit Vorzeichen. Bei langen
+Codes sind die ersten sieben Bits null. Die übrigen zehn Bits eines
+17-Bit-Fensters indizieren den zweiten Tabellenteil. Der Decoder erkennt
+das häufige B.14-Blockende direkt und verwendet beim ersten Koeffizienten
+eines Nicht-Intra-Blocks dasselbe Fenster für den Sonderfall `1s`.
+
+Die beiden zur Übersetzungszeit erzeugten Tabellen belegen zusammen
+18 statt 6 KiB schreibgeschützte Daten im Linux-Build. Es gibt keine
+zusätzlichen Heap-Allokationen. Eine dichtere Anordnung mit drei
+Indexbereichen war bei den kleineren I/P/B-Strömen langsamer. Eine
+Variante mit gepackten 16-Bit-Einträgen zeigte keinen durchgängigen
+Geschwindigkeitsvorteil. Deshalb bleiben die drei Werte getrennt.
+
+Die Messung verwendet den oben beschriebenen Vergleich mit zwölf Paaren
+auf CPU 2. Die Tabelle zeigt Mediane und die paarweisen Änderungen mit
+MAD in Prozentpunkten. Absolute Raten verschiedener Messreihen hängen
+von Auslastung und Takt ab.
+
+| Motiv | Bilder/s vorher → nachher | Durchsatz paarweise | CPU-µs/Bild vorher → nachher | CPU-Zeit paarweise | Spitzen-RSS in KiB vorher → nachher |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ball | 5.474 → 5.492 | +0,33 % (0,54) | 182,60 → 182,09 | −0,28 % (0,46) | 41.168 → 41.196 |
+| SMPTE | 2.337 → 2.491 | +6,69 % (0,30) | 427,84 → 401,41 | −6,28 % (0,26) | 41.118 → 41.078 |
+
+Beim Ball bleibt die Änderung innerhalb der Streuung. Bei SMPTE ist
+der Gewinn deutlich. Der Spitzen-RSS bleibt bei beiden Motiven innerhalb
+der Streuung. In einer getrennten Messreihe auf CPU 2 erreichte die
+neue Kette beim Ball 5.531 Bilder/s gegenüber 5.714 mit GStreamer und
+libav (paarweise −3,06 %, MAD 0,33). Bei SMPTE waren es 2.459
+gegenüber 2.629 Bildern/s (−6,25 %, MAD 1,34).
+
+In den separaten SMPTE-Profilen blieb das Lesen der Bits und
+Koeffizienten die größte Gruppe. Ihr Anteil sank von 46,9 % bei
+7.513 Stichproben auf 33,5 % bei 10.807 Stichproben. Die Last änderte
+sich während der Aufnahme. Aus den Anteilen allein lässt sich daher
+kein Zeitgewinn ableiten.
+
+Der Test `all_ac_prefixes_and_truncations_match_the_code_lists` prüft
+für beide Tabellen alle 524.286 Bitfolgen der Längen 0 bis 17 gegen
+die Codelisten, einschließlich Fehlerart und verbrauchter Bits. Er prüft
+auch die Sonderregel für den ersten Nicht-Intra-Koeffizienten. Sechs
+erzeugte MPEG-1/2-Elementarströme lieferten bytegleiche Rohbilder.
+Für beide TS-Motive stimmten alle 1.500 PTS und Bildprüfsummen mit
+`ed88749` überein.
 
 #### Vergleich wiederholen
 
@@ -753,16 +802,20 @@ Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
 `gst-inspect-1.0` und `checksumsink` benötigt. Jeder Build erhält sein
 eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
 zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
-Die Messläufe gehen wie oben direkt an `fakesink`.
+Die Messläufe gehen wie oben direkt an `fakesink`. Die Befehle vergleichen
+den aktuellen Arbeitsstand mit `ed88749`. Für den ersten Vergleich mit
+M5o im Checkout von `ed88749` die Werte `base=c85d21c` und `cpu=6` setzen.
 
 ```sh
 work=$(mktemp -d)
+base=ed88749
+cpu=2
 mkdir "$work/base"
-git archive c85d21c | tar -x -C "$work/base"
+git archive "$base" | tar -x -C "$work/base"
 export CARGO_PROFILE_RELEASE_DEBUG=1
 cargo build --locked --release -p gst-plugin-mpeg2rs --manifest-path "$work/base/Cargo.toml" --target-dir "$work/base/target"
 cargo build --locked --release -p gst-plugin-mpeg2rs --target-dir target
-GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c 6 /usr/bin/python3 benchmarks/playback.py \
+GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c "$cpu" /usr/bin/python3 benchmarks/playback.py \
   --compare "$work/base/target/release/libgstmpeg2rs.so" --rounds 12
 ```
 
@@ -772,7 +825,7 @@ bleiben mit dem zugehörigen Build im temporären Verzeichnis.
 
 ```sh
 GST_PLUGIN_PATH_1_0="$work/base/target/release" CPUPROFILE_FREQUENCY=997 \
-  PYTHONPATH=benchmarks taskset -c 6 /usr/bin/python3 - "$work" <<'PY'
+  PYTHONPATH=benchmarks taskset -c "$cpu" /usr/bin/python3 - "$work" <<'PY'
 import ctypes, os, sys
 from pathlib import Path
 import playback

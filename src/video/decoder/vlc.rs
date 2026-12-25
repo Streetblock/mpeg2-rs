@@ -243,12 +243,12 @@ pub(super) fn motion_vector(
 pub(super) fn first_coefficient<const MPEG1: bool>(
     bits: &mut Bits<'_>,
 ) -> Result<(usize, i32), DecodeError> {
-    let prefix = bits.peek(2)?;
-    if prefix >= 0b10 {
+    let word = bits.peek_padded(17) as usize;
+    if word >> 16 != 0 {
         bits.skip(2)?;
-        return Ok((0, if prefix == 0b10 { 1 } else { -1 }));
+        return Ok((0, if word >> 15 == 0b10 { 1 } else { -1 }));
     }
-    ac::<MPEG1>(bits, false)?.ok_or(DecodeError::InvalidVlc)
+    decode_ac::<MPEG1>(bits, &ZERO, word)?.ok_or(DecodeError::InvalidVlc)
 }
 
 // Tables B.12 and B.13. After the short codes, the size is determined
@@ -280,37 +280,14 @@ pub(super) fn dc(bits: &mut Bits<'_>, luma: bool) -> Result<i32, DecodeError> {
     })
 }
 
-// A prefix entry holds the length without the sign bit, run and magnitude.
+// Prefix length without the sign bit, code, run and magnitude.
 // Magnitude zero marks EOB (run 0) or Escape (run 1).
-type Entry = (u8, u8, u8);
-
-const fn prefixes(codes: &[(u8, usize, u8, u8)]) -> [Entry; 1024] {
-    let mut entries = [(0, 0, 0); 1024];
-    let mut i = 0;
-    while i < codes.len() {
-        let (width, code, run, level) = codes[i];
-        let first = code << (10 - width);
-        let mut j = first;
-        while j < first + (1 << (10 - width)) {
-            assert!(entries[j].0 == 0);
-            entries[j] = (width, run, level);
-            j += 1;
-        }
-        i += 1;
-    }
-    // Prefixes 0..8 are reserved for the long-code path.
-    let mut k = 8;
-    while k < 1024 {
-        assert!(entries[k].0 != 0);
-        k += 1;
-    }
-    entries
-}
+type Code = (u8, usize, u8, u8);
 
 // Table B.14 for subsequent coefficients. In an intra block the first
 // coefficient was already decoded as differential DC (§7.2.2.2).
 #[rustfmt::skip]
-static ZERO: [Entry; 1024] = prefixes(&[
+const B14: &[Code] = &[
     (2, 0b10, 0, 0), (2, 0b11, 0, 1), (3, 0b011, 1, 1),
     (4, 0b0100, 0, 2), (4, 0b0101, 2, 1), (5, 0b00101, 0, 3),
     (5, 0b00110, 4, 1), (5, 0b00111, 3, 1), (6, 0b000001, 1, 0),
@@ -322,11 +299,11 @@ static ZERO: [Entry; 1024] = prefixes(&[
     (8, 0b00100111, 10, 1), (10, 0b0000001000, 16, 1), (10, 0b0000001001, 5, 2),
     (10, 0b0000001010, 0, 7), (10, 0b0000001011, 2, 3), (10, 0b0000001100, 1, 4),
     (10, 0b0000001101, 15, 1), (10, 0b0000001110, 14, 1), (10, 0b0000001111, 4, 2),
-]);
+];
 
 // Table B.15 when intra_vlc_format is set.
 #[rustfmt::skip]
-static ONE: [Entry; 1024] = prefixes(&[
+const B15: &[Code] = &[
     (2, 0b10, 0, 1), (3, 0b010, 1, 1), (3, 0b110, 0, 2),
     (4, 0b0110, 0, 0), (4, 0b0111, 0, 3), (5, 0b00101, 2, 1),
     (5, 0b00110, 1, 2), (5, 0b00111, 3, 1), (5, 0b11100, 0, 4),
@@ -342,7 +319,7 @@ static ONE: [Entry; 1024] = prefixes(&[
     (8, 0b11111110, 0, 14), (8, 0b11111111, 0, 15), (9, 0b000000100, 5, 2),
     (9, 0b000000101, 14, 1), (9, 0b000000111, 15, 1), (10, 0b0000001100, 2, 4),
     (10, 0b0000001101, 16, 1),
-]);
+];
 
 // Codes longer than ten bits have 7..=11 leading zeros, a one and a
 // four-bit suffix. Rows are indexed by the zero count, columns by suffix.
@@ -360,29 +337,67 @@ const LONG: [[(u8, u8); 16]; 5] = [
      (13,2), (12,2), (11,2), (31,1), (30,1), (29,1), (28,1), (27,1)],
 ];
 
-fn long_code(word: u32, alternate: bool, remaining: usize) -> Result<Entry, DecodeError> {
-    let zeros = (word.leading_zeros() - 15) as u8; // 17-bit lookahead
-    if zeros > 11 {
-        return Err(if remaining < 12 {
-            DecodeError::Truncated
-        } else {
-            DecodeError::InvalidVlc
-        });
+// Each entry holds the total length, run and signed level. The first
+// 11 bits cover every short code including its sign. Long codes have
+// at least seven leading zeros, leaving ten bits of the 17-bit window.
+type Entry = (u8, u8, i8);
+const SHORT_SIZE: usize = 1 << 11;
+const LONG_SIZE: usize = 1 << 10;
+type AcTable = [Entry; SHORT_SIZE + LONG_SIZE];
+const INVALID: u8 = 2; // Third zero-level marker, after EOB and Escape.
+
+const fn fill(table: &mut AcTable, base: usize, bits: u8, code: Code) {
+    let (width, prefix, run, level) = code;
+    let length = width + (level != 0) as u8;
+    let start = prefix << (bits - width);
+    let mut i = start;
+    while i < start + (1 << (bits - width)) {
+        assert!(table[base + i].0 == 0);
+        let negative = i & (1 << (bits - length)) != 0;
+        let value = level as i8;
+        table[base + i] = (length, run, if negative { -value } else { value });
+        i += 1;
     }
-    let width = zeros + 5;
-    let suffix = (word >> (17 - width)) & 15;
-    let (run, level) = LONG[usize::from(zeros - 7)][suffix as usize];
-    // These pairs moved to short codes in Table B.15. Their former
-    // positions are unassigned, not alternative spellings.
-    if alternate && matches!((run, level), (0, 8..=15) | (1, 5) | (2, 4)) {
-        return Err(if remaining < usize::from(width) {
-            DecodeError::Truncated
-        } else {
-            DecodeError::InvalidVlc
-        });
-    }
-    Ok((width, run, level))
 }
+
+const fn prefixes(codes: &[Code], alternate: bool) -> AcTable {
+    let mut table = [(0, 0, 0); SHORT_SIZE + LONG_SIZE];
+    let mut i = 0;
+    while i < codes.len() {
+        fill(&mut table, 0, 11, codes[i]);
+        i += 1;
+    }
+    // Twelve consecutive zeros are invalid even without a sign bit.
+    fill(&mut table, SHORT_SIZE, 17, (12, 0, INVALID, 0));
+    let mut row = 0;
+    while row < LONG.len() {
+        let mut suffix = 0;
+        while suffix < 16 {
+            let (run, level) = LONG[row][suffix];
+            // B.15 reassigns these pairs to short codes only.
+            let (run, level) = if alternate && matches!((run, level), (0, 8..=15) | (1, 5) | (2, 4))
+            {
+                (INVALID, 0)
+            } else {
+                (run, level)
+            };
+            let code = (12 + row as u8, 16 + suffix, run, level);
+            fill(&mut table, SHORT_SIZE, 17, code);
+            suffix += 1;
+        }
+        row += 1;
+    }
+    // The first 16 short indices are routed to the long table.
+    let mut k = 16;
+    while k < table.len() {
+        assert!(table[k].0 != 0);
+        k += 1;
+    }
+    table
+}
+
+static ZERO: AcTable = prefixes(B14, false);
+static ONE: AcTable = prefixes(B15, true);
 
 // H.262 §7.2.2. Return the number of preceding zeros and the signed
 // coefficient, or None for end of block. The caller checks the scan index.
@@ -391,51 +406,71 @@ pub(super) fn ac<const MPEG1: bool>(
     bits: &mut Bits<'_>,
     alternate: bool,
 ) -> Result<Option<(usize, i32)>, DecodeError> {
-    let word = look(bits, 17)?;
-    let prefix = (word >> 7) as usize;
-    let (width, run, level) = if prefix < 8 {
-        long_code(word, alternate, bits.remaining())?
-    } else if alternate {
-        ONE[prefix]
-    } else {
-        ZERO[prefix]
-    };
-    if level == 0 {
-        bits.skip(width)?;
-        if run == 0 {
-            return Ok(None);
-        }
-        let run = bits.read(6)? as usize;
-        if MPEG1 {
-            // ISO/IEC 11172-2 Table B.5, H.262 D.9.3. The sentinels
-            // extend the signed byte to +128..255 or -255..-128.
-            let level = match bits.read(8)? as i8 {
-                0 => match bits.read(8)? {
-                    n @ 128..=255 => n as i32,
-                    _ => return Err(DecodeError::InvalidVlc),
-                },
-                -128 => match bits.read(8)? {
-                    n @ 1..=128 => n as i32 - 256,
-                    _ => return Err(DecodeError::InvalidVlc),
-                },
-                n => i32::from(n),
-            };
-            return Ok(Some((run, level)));
-        }
-        // H.262 Table B.16 uses a signed 12-bit two's complement value.
-        let level = ((bits.read(12)? as i32) << 20) >> 20;
-        if matches!(level, 0 | -2048) {
-            return Err(DecodeError::InvalidVlc);
-        }
-        return Ok(Some((run, level)));
+    // Check the frequent B.14 end-of-block before accessing the table.
+    // Even an empty window is safe: its padded zeros select the invalid
+    // twelve-zero prefix, which requires twelve real bits to reject.
+    let word = bits.peek_padded(17) as usize;
+    if !alternate && word >> 15 == 0b10 {
+        bits.skip(2)?;
+        return Ok(None);
     }
-    bits.skip(width + 1)?;
-    let negative = word & (1 << (16 - width)) != 0;
-    let value = i32::from(level);
-    Ok(Some((
-        usize::from(run),
-        if negative { -value } else { value },
-    )))
+    decode_ac::<MPEG1>(bits, if alternate { &ONE } else { &ZERO }, word)
+}
+
+#[inline]
+fn decode_ac<const MPEG1: bool>(
+    bits: &mut Bits<'_>,
+    table: &AcTable,
+    word: usize,
+) -> Result<Option<(usize, i32)>, DecodeError> {
+    let index = if word < LONG_SIZE {
+        SHORT_SIZE + word
+    } else {
+        word >> 6
+    };
+    let (width, run, level) = table[index];
+    if level != 0 {
+        bits.skip(width)?;
+        return Ok(Some((usize::from(run), i32::from(level))));
+    }
+    if run == INVALID {
+        return Err(if bits.remaining() < usize::from(width) {
+            DecodeError::Truncated
+        } else {
+            DecodeError::InvalidVlc
+        });
+    }
+    bits.skip(width)?;
+    if run == 0 {
+        return Ok(None);
+    }
+    escape::<MPEG1>(bits).map(Some)
+}
+
+fn escape<const MPEG1: bool>(bits: &mut Bits<'_>) -> Result<(usize, i32), DecodeError> {
+    let run = bits.read(6)? as usize;
+    if MPEG1 {
+        // ISO/IEC 11172-2 Table B.5, H.262 D.9.3. The sentinels
+        // extend the signed byte to +128..255 or -255..-128.
+        let level = match bits.read(8)? as i8 {
+            0 => match bits.read(8)? {
+                n @ 128..=255 => n as i32,
+                _ => return Err(DecodeError::InvalidVlc),
+            },
+            -128 => match bits.read(8)? {
+                n @ 1..=128 => n as i32 - 256,
+                _ => return Err(DecodeError::InvalidVlc),
+            },
+            n => i32::from(n),
+        };
+        return Ok((run, level));
+    }
+    // H.262 Table B.16 uses a signed 12-bit two's complement value.
+    let level = ((bits.read(12)? as i32) << 20) >> 20;
+    if matches!(level, 0 | -2048) {
+        return Err(DecodeError::InvalidVlc);
+    }
+    Ok((run, level))
 }
 
 #[cfg(test)]
@@ -777,6 +812,92 @@ mod tests {
                 assert_eq!(exact((prefix << size) | max, len, parse), Ok(max as i32));
                 assert_eq!(exact(prefix << size, len, parse), Ok(-(max as i32)));
                 assert_eq!(exact(prefix << size >> 1, len - 1, parse), Err(Truncated));
+            }
+        }
+    }
+
+    // Walk the original codes without the generated lookup or zero padding.
+    // These windows are too short to contain a complete Escape payload.
+    fn read_ac_prefix(
+        bits: &mut Bits<'_>,
+        alternate: bool,
+    ) -> Result<Option<(usize, i32)>, DecodeError> {
+        let codes = if alternate { B15 } else { B14 };
+        let (width, run, level) = if let Some(&(width, _, run, level)) = codes
+            .iter()
+            .find(|&&(width, code, _, _)| bits.peek(width) == Ok(code as u32))
+        {
+            if level == 0 {
+                bits.skip(width)?;
+                if run == 0 {
+                    return Ok(None);
+                }
+                bits.skip(6)?;
+                return Err(Truncated);
+            }
+            (width, run, level)
+        } else {
+            // 7..=11 leading zeros, a one, then four suffix bits.
+            let mut zeros = 0;
+            while bits.peek(zeros + 1)? == 0 {
+                zeros += 1;
+                if zeros == 12 {
+                    return Err(InvalidVlc);
+                }
+            }
+            if zeros < 7 {
+                return Err(Truncated);
+            }
+            let width = zeros + 5;
+            let suffix = bits.peek(width)? & 15;
+            let (run, level) = LONG[usize::from(zeros - 7)][suffix as usize];
+            if codes.iter().any(|&(_, _, r, l)| (r, l) == (run, level)) {
+                return Err(InvalidVlc);
+            }
+            (width, run, level)
+        };
+        let sign = bits.read(width + 1)? & 1;
+        let level = i32::from(level);
+        Ok(Some((
+            usize::from(run),
+            if sign == 0 { level } else { -level },
+        )))
+    }
+
+    #[test]
+    fn all_ac_prefixes_and_truncations_match_the_code_lists() {
+        for alternate in [false, true] {
+            for len in 0..=17 {
+                for word in 0..1u32 << len {
+                    let bytes = word.to_be_bytes();
+                    let mut expected = Bits {
+                        data: &bytes,
+                        pos: 32 - len,
+                    };
+                    let mut actual = Bits { ..expected };
+                    let mut first = Bits { ..expected };
+                    let reference = read_ac_prefix(&mut expected, alternate);
+                    assert_eq!(
+                        (ac::<false>(&mut actual, alternate), actual.pos),
+                        (reference, expected.pos),
+                        "alternate {alternate}, length {len}, word {word:b}"
+                    );
+                    if !alternate {
+                        // Only the two-bit 1s codes differ in first position.
+                        let special = len >= 2 && word >> (len - 1) == 1;
+                        let (value, end) = if special {
+                            let level = if word >> (len - 2) == 2 { 1 } else { -1 };
+                            (Ok((0, level)), first.pos + 2)
+                        } else {
+                            (reference.map(Option::unwrap), expected.pos)
+                        };
+                        assert_eq!(
+                            (first_coefficient::<false>(&mut first), first.pos),
+                            (value, end),
+                            "first, length {len}, word {word:b}"
+                        );
+                    }
+                }
             }
         }
     }
