@@ -52,12 +52,11 @@ impl Oracle {
 
     // Recompute from signed VLC levels, never from the fixed-point
     // decoder's dequantized block. H.262 §§7.4–7.5 and Annex D.9.1.
-    pub(super) fn transform<const MPEG1: bool>(
-        &mut self,
+    pub(super) fn coefficients<const MPEG1: bool>(
         levels: [i32; 64],
         mode: &BlockMode,
         matrices: &Matrices,
-    ) -> ([i32; 64], bool) {
+    ) -> [i32; 64] {
         let weights = if mode.intra {
             &matrices.intra
         } else {
@@ -79,6 +78,16 @@ impl Oracle {
         if !MPEG1 && coeffs.iter().sum::<i32>() % 2 == 0 {
             coeffs[63] ^= 1;
         }
+        coeffs
+    }
+
+    pub(super) fn transform<const MPEG1: bool>(
+        &mut self,
+        levels: [i32; 64],
+        mode: &BlockMode,
+        matrices: &Matrices,
+    ) -> ([i32; 64], bool) {
+        let coeffs = Self::coefficients::<MPEG1>(levels, mode, matrices);
         // Integral intra DC with no AC is also checked for exact equality.
         // The MPEG-2 parity correction cannot move it by half a sample.
         let exact_dc = mode.intra && coeffs[0] % 8 == 0 && levels[1..].iter().all(|&v| v == 0);

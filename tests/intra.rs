@@ -68,6 +68,30 @@ fn slice_header_alignment_preserves_pixels_and_macroblock_lengths() {
 }
 
 #[test]
+fn fractional_dc_preserves_mismatch_before_a_flat_macroblock() {
+    let mut decoder = IntraDecoder::new();
+    for scan in [0, 0x04] {
+        let mut coding = CODING.to_vec();
+        coding[6] |= 0x04; // Nine-bit DC precision.
+        coding[7] |= scan;
+        let mut data = sequence(32, 16);
+        data.extend(INTRA);
+        data.extend(coding);
+        data.extend([0, 0, 1, 1]);
+        data.extend(pack(&["00010 0 1 1", DC, "1 1", DC]));
+        let frame = decoder.decode(&data).unwrap();
+        for (y, row) in frame.y.rows().enumerate() {
+            // +1 at this precision gives 128.5. The (7, 7) mismatch
+            // term alternates in sign. The next +1 gives exactly 129.
+            for (x, &sample) in row[..16].iter().enumerate() {
+                assert_eq!(sample, 128 + u8::from((x + y) % 2 == 0));
+            }
+            assert_eq!(row[16..], [129; 16]);
+        }
+    }
+}
+
+#[test]
 fn macroblock_exceptions_are_per_row_across_slice_boundaries() {
     // Six DC codes, 6 × 32 escape-coded AC levels and six EOBs = 4636 bits.
     let mut long = String::new();

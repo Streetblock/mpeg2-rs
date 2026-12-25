@@ -63,26 +63,23 @@ pub(super) fn reconstruct<const MPEG1: bool>(
     let dc = block[0]
         .saturating_mul(8 >> dc_precision)
         .clamp(-2048, 2047);
-    block[0] = dc;
-    if dc & 7 == 0 && block[1..].iter().all(|&level| level == 0) {
-        // Mismatch adds less than a quarter sample at every position.
-        // An integer DC output therefore rounds to a flat block.
-        block[63] = i32::from(!MPEG1);
-        return [(dc / 8).clamp(0, 255) as u8; 64];
-    }
-
     if MPEG1 {
+        block[0] = dc;
         mpeg1_inverse(&mut block[1..], &matrix[1..], scale, true);
         return idct(block);
     }
 
     // H.262 §7.4.2.3 with k = 0. Signed division truncates towards zero.
     // 12-bit levels, 8-bit weights and scale <= 112 fit in i32.
+    // Include DC in parity just once. A zero placeholder lets the compiler
+    // vectorize all 64 entries without a shorter final group.
     let mut parity = dc;
-    for (level, &weight) in block[1..].iter_mut().zip(&matrix[1..]) {
+    block[0] = 0;
+    for (level, &weight) in block.iter_mut().zip(matrix) {
         *level = (*level * i32::from(weight) * scale / 16).clamp(-2048, 2047);
         parity ^= *level;
     }
+    block[0] = dc;
     // Mismatch control follows saturation and makes the sum odd (§7.4.4).
     block[63] ^= 1 ^ (parity & 1);
     idct(block)
@@ -101,10 +98,21 @@ pub(super) fn residual<const MPEG1: bool>(
         return idct_samples(block, |v| v.clamp(-256, 255) as i16);
     }
     let mut parity = 0;
-    for (level, &weight) in block.iter_mut().zip(matrix) {
-        let odd = 2 * *level + level.signum();
-        *level = (odd * i32::from(weight) * scale / 32).clamp(-2048, 2047);
-        parity ^= *level;
+    if scale & 1 == 0 && *matrix == [16; 64] {
+        // For the default matrix and even scales, 16 * scale / 32
+        // is exact. Odd scales still require signed truncation below.
+        let factor = scale / 2;
+        for level in block.iter_mut() {
+            let odd = 2 * *level + level.signum();
+            *level = (odd * factor).clamp(-2048, 2047);
+            parity ^= *level;
+        }
+    } else {
+        for (level, &weight) in block.iter_mut().zip(matrix) {
+            let odd = 2 * *level + level.signum();
+            *level = (odd * i32::from(weight) * scale / 32).clamp(-2048, 2047);
+            parity ^= *level;
+        }
     }
     block[63] ^= 1 ^ (parity & 1);
     // Keep signed differences until the prediction has been added.
@@ -127,15 +135,17 @@ fn mpeg1_inverse(block: &mut [i32], matrix: &[u8], scale: i32, intra: bool) {
     }
 }
 
+// Q23 weight for DC and frequency four.
+const C4: i64 = 2_965_821;
+
 // One axis of Annex A's separable IDCT. Constants are
 // round(2^23 * cos(k * pi / 16) / 2), k = 1..7. The DC multiplier
 // equals C4. Reflection about the centre changes only the odd terms.
 #[inline]
-fn axis([a, b, c, d, e, f, g, h]: [i64; 8]) -> [i64; 8] {
+const fn axis([a, b, c, d, e, f, g, h]: [i64; 8]) -> [i64; 8] {
     const C1: i64 = 4_113_712;
     const C2: i64 = 3_875_032;
     const C3: i64 = 3_487_436;
-    const C4: i64 = 2_965_821;
     const C5: i64 = 2_330_230;
     const C6: i64 = 1_605_091;
     const C7: i64 = 818_268;
@@ -168,16 +178,39 @@ fn idct(block: &[i32; 64]) -> [u8; 64] {
 fn idct_samples<T: Copy + Default>(block: &[i32; 64], convert: impl Fn(i64) -> T) -> [T; 64] {
     // Each axis sums eight products with multipliers below 2^22.
     // Magnitudes after both axes stay below 2048 * (8 * 2^22)^2 = 2^61.
+    let input = block.as_chunks::<8>().0;
+    let sample = |v: i64| convert((v + (1 << 45)) >> 46);
+
+    // Only the first row and possibly (7, 7) are populated. The first
+    // row contributes the same values to every output line. Add the
+    // (7, 7) term (often from mismatch control) before rounding once.
+    if block[8..63] == [0; 55] {
+        let row = axis(input[0].map(i64::from)).map(|v| v * C4);
+        if block[63] == 0 {
+            let samples = row.map(sample);
+            return core::array::from_fn(|i| samples[i % 8]);
+        }
+        const LAST: [i64; 8] = axis([0, 0, 0, 0, 0, 0, 0, 1]);
+        let last_row = LAST.map(|v| v * i64::from(block[63]));
+        return core::array::from_fn(|i| {
+            let x = i % 8;
+            sample(row[x] + last_row[x] * LAST[i / 8])
+        });
+    }
+
     let mut rows = [[0_i64; 8]; 8];
-    for (out, row) in rows.iter_mut().zip(block.as_chunks::<8>().0) {
-        *out = axis(row.map(i64::from));
+    for (out, row) in rows.iter_mut().zip(input) {
+        *out = if row[1..] == [0; 7] {
+            [i64::from(row[0]) * C4; 8]
+        } else {
+            axis(row.map(i64::from))
+        };
     }
     let mut samples = [T::default(); 64];
     for x in 0..8 {
         let column = axis(core::array::from_fn(|y| rows[y][x]));
         for (y, value) in column.into_iter().enumerate() {
-            // Round once after both passes.
-            samples[y * 8 + x] = convert((value + (1 << 45)) >> 46);
+            samples[y * 8 + x] = sample(value);
         }
     }
     samples
@@ -287,3 +320,5 @@ mod tests {
 pub(super) mod accuracy;
 #[cfg(test)]
 mod bounds;
+#[cfg(test)]
+mod exact;

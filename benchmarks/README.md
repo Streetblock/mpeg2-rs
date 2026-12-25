@@ -879,6 +879,77 @@ Elementarströme lieferten gegenüber `cf7f183` bytegleiche Rohbilder.
 Bei den 1.500 Bildern der beiden TS-Motive stimmten PTS und SHA-256
 jeweils überein.
 
+#### Inverse Quantisierung und IDCT
+
+Im SMPTE-Profil auf CPU 2 sank der Anteil der inversen Quantisierung
+und IDCT von 22,5 % bei `fcec5c0` (1.550 von 6.902 Stichproben) auf
+18,8 % (1.251 von 6.648). Auf Bitzugriff, VLC und Koeffizienten entfielen
+danach 44,0 %. Inlining kann die Zuordnung verschieben.
+
+Eine separate Zählung zeigte, wie oft Intra-Blöcke ohne AC-Koeffizienten
+auskommen. Beim Ball waren es 619.123 von 637.014 (97,2 %), bei SMPTE
+577.768 von 718.374 (80,4 %). Der Decoder erkennt diese Blöcke an der
+letzten Scanposition. Ergibt der DC-Wert eine ganze Zahl pro Pixel,
+füllt er die acht Zeilen direkt. Bei gebrochenen Werten bleibt die
+Paritätskorrektur vor dem Runden erhalten.
+
+Für MPEG-2 verarbeitet die inverse Intra-Quantisierung alle 64 Positionen
+in einer Schleife mit einem Nullwert an der separat berechneten DC-Position.
+Bei Inter-Blöcken mit Standardmatrix und geradem Skalenwert genügt die
+Multiplikation mit dem halben Skalenwert. Die IDCT vereinfacht Zeilen,
+in denen nur die erste Spalte belegt sein kann. Sind im ganzen Block
+nur die erste Zeile und eventuell Position 63 belegt, genügt eine
+Zeilentransformation. Der Beitrag von Position 63 wird vor der einzigen
+Rundung nach beiden Achsen addiert.
+
+Die vollständige GStreamer-Kette erreichte gegenüber `fcec5c0` in
+zwölf Messpaaren auf CPU 2 beim Ball +4,90 % (MAD 2,07 Prozentpunkte)
+und bei SMPTE +4,26 % (0,35). Wegen der größeren Streuung beim Ball
+folgte eine zweite Serie mit 24 Paaren je Motiv. Die CPU-Auslastung
+des Gesamtsystems einschließlich der Messung betrug dabei im Mittel
+11,7 %. Die Tabelle zeigt diese zweite Serie mit Medianen pro Build
+und paarweisen Änderungen samt MAD in Prozentpunkten.
+
+| Motiv | Bilder/s vorher → nachher | Durchsatz | µs CPU/Bild vorher → nachher | CPU-Zeit pro Bild | Spitzen-RSS in KiB vorher → nachher |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ball | 5.598 → 5.884 | +5,21 % (1,40) | 178,55 → 169,93 | −4,97 % (1,26) | 41.100 → 41.158 |
+| SMPTE | 2.564 → 2.674 | +4,33 % (0,84) | 389,99 → 373,95 | −4,16 % (0,75) | 41.152 → 41.100 |
+
+Ein separater Test auf CPU 2 übergab vorab getrennte Bilder an
+`DisplayDecoder` und maß je acht Paare mit wechselnder Reihenfolge.
+Nach dem Warmlauf zählte je SD-Motiv ein kompletter Durchgang, bei
+den kürzeren Strömen der Median aus drei Durchgängen. Der geringste
+Gewinn trat beim dichten Rauschmuster auf.
+
+| Motiv | Bilder/s vorher → nachher | Durchsatz paarweise (MAD in Prozentpunkten) |
+| --- | ---: | ---: |
+| Ball, SD | 7.371 → 8.008 | +8,60 % (0,13) |
+| SMPTE, SD | 2.973 → 3.140 | +5,84 % (0,32) |
+| I/P/B | 7.610 → 8.252 | +8,47 % (0,16) |
+| Zeilensprung | 7.666 → 8.058 | +5,05 % (0,28) |
+| Rauschen | 1.414 → 1.435 | +1,58 % (0,12) |
+| Ball, MPEG-1 | 15.633 → 16.516 | +5,54 % (0,27) |
+
+In einem separaten Vergleich auf CPU 2 mit je zwölf Durchläufen pro
+Motiv und Kette lagen die drei Varianten nahe beieinander. Beim Ball
+lag die Differenz zur Referenz innerhalb der Streuung. Bei SMPTE lag
+die Rust-Kette knapp vor der Referenz und knapp hinter der Kombination
+aus eigenem Demuxer und Parser mit libav. Diese Messung prüft die
+PTS aller drei Ketten. Der Bildvergleich unten gilt für die Rust-Builds.
+
+| Motiv | Rust, Bilder/s | Eigener Demuxer und Parser mit libav | GStreamer mit libav | Rust relativ zur Referenz, paarweise (MAD) |
+| --- | ---: | ---: | ---: | ---: |
+| Ball | 5.862 | 5.815 | 5.735 | +1,96 % (1,97) |
+| SMPTE | 2.679 | 2.687 | 2.656 | +0,81 % (0,28) |
+
+Die Tests vergleichen die Koeffizienten mit der unabhängigen statischen
+Referenz und die unbeschnittenen IDCT-Ergebnisse mit einem vollständigen
+zweidimensionalen Q23-Matrixprodukt. Die erweiterte Statistik über acht
+Millionen Blöcke blieb innerhalb der Genauigkeitsgrenzen. Gegenüber
+`fcec5c0` waren alle 2.310 I420-Bilder aus sechs erzeugten MPEG-1/2-
+Elementarströmen bytegleich. Für die beiden TS-Motive stimmten außerdem
+alle 1.500 PTS und SHA-256-Prüfsummen überein.
+
 #### Vergleich wiederholen
 
 Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
@@ -886,14 +957,15 @@ Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
 eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
 zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
 Die Messläufe gehen wie oben direkt an `fakesink`. Die Befehle vergleichen
-den aktuellen Arbeitsstand mit `cf7f183`. Für den AC-Vergleich im
-Checkout von `cf7f183` die Basis `base=ed88749` wählen. Für den ersten
+den aktuellen Arbeitsstand mit `fcec5c0`. Für den Bitleser-Vergleich
+im Checkout von `fcec5c0` die Basis `base=cf7f183` wählen, für den
+AC-Vergleich bei `cf7f183` die Basis `base=ed88749`. Für den ersten
 Vergleich mit M5o im Checkout von `ed88749` die Werte `base=c85d21c`
-und `cpu=6` setzen.
+und `cpu=6` setzen. Die früheren Messungen liefen mit `--rounds 12`.
 
 ```sh
 work=$(mktemp -d)
-base=cf7f183
+base=fcec5c0
 cpu=2
 mkdir "$work/base"
 git archive "$base" | tar -x -C "$work/base"
@@ -901,7 +973,7 @@ export CARGO_PROFILE_RELEASE_DEBUG=1
 cargo build --locked --release -p gst-plugin-mpeg2rs --manifest-path "$work/base/Cargo.toml" --target-dir "$work/base/target"
 cargo build --locked --release -p gst-plugin-mpeg2rs --target-dir target
 GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c "$cpu" /usr/bin/python3 benchmarks/playback.py \
-  --compare "$work/base/target/release/libgstmpeg2rs.so" --rounds 12
+  --compare "$work/base/target/release/libgstmpeg2rs.so" --rounds 24
 ```
 
 Für ein separates CPU-Profil mit `libprofiler.so.0` kann man den

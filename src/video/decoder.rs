@@ -1067,7 +1067,8 @@ impl Surface<'_> {
             };
             let plane = &mut self.planes[component][y * stride + x..];
             let mut block = [0i32; 64];
-            mode.coefficients::<MPEG1>(bits, luma, &mut dc[component], &mut block)?;
+            let last_scan =
+                mode.coefficients::<MPEG1>(bits, luma, &mut dc[component], &mut block)?;
             let pitch = stride * step;
             #[cfg(test)]
             if let Some(oracle) = &mut self.oracle {
@@ -1083,11 +1084,23 @@ impl Surface<'_> {
                 continue;
             }
             if mode.intra {
+                let precision = mode.pic.intra_dc_precision;
+                // Both scans start at DC. With no AC and an integral sample,
+                // mismatch control adds less than a quarter sample everywhere.
+                // The predictor range was checked while reading the block.
+                if last_scan == 0 && block[0] & ((1 << precision) - 1) == 0 {
+                    let sample = (block[0] >> precision) as u8;
+                    for line in 0..8 {
+                        let start = line * pitch;
+                        plane[start..start + 8].fill(sample);
+                    }
+                    continue;
+                }
                 let samples = transform::reconstruct::<MPEG1>(
                     &mut block,
                     &self.matrices.intra,
                     mode.scale,
-                    mode.pic.intra_dc_precision,
+                    precision,
                 );
                 for (line, samples) in samples.as_chunks::<8>().0.iter().enumerate() {
                     let start = line * pitch;
@@ -1117,13 +1130,14 @@ struct BlockMode {
 }
 
 impl BlockMode {
+    // Return the last coded scan position, including DC for intra blocks.
     fn coefficients<const MPEG1: bool>(
         &self,
         bits: &mut Bits<'_>,
         luma: bool,
         predictor: &mut i32,
         block: &mut [i32; 64],
-    ) -> Result<(), DecodeError> {
+    ) -> Result<usize, DecodeError> {
         let scan = if self.pic.alternate_scan {
             &transform::ALTERNATE
         } else {
@@ -1137,7 +1151,7 @@ impl BlockMode {
             }
             block[0] = *predictor;
             if MPEG1 && self.pic.coding_type == 4 {
-                return Ok(()); // No AC or EOB in D pictures (H.262 D.9.6).
+                return Ok(0); // No AC or EOB in D pictures (H.262 D.9.6).
             }
         } else {
             let (run, level) = vlc::first_coefficient::<MPEG1>(bits)?;
@@ -1151,7 +1165,7 @@ impl BlockMode {
             let &index = scan.get(pos).ok_or(DecodeError::InvalidVlc)?;
             block[index] = level;
         }
-        Ok(())
+        Ok(pos)
     }
 }
 
