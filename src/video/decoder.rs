@@ -1190,6 +1190,52 @@ impl BlockMode {
             mask = 1 << index;
             block[index] = level;
         }
+        // A complete eight-byte window covers at least 57 real bits at
+        // every alignment. Three B.14 codes need at most 3 * 17 bits.
+        // The single-symbol reader handles B.15 and the slice tail.
+        #[cfg(target_pointer_width = "64")]
+        if !(self.intra && self.pic.intra_vlc_format) {
+            let mut cursor = bits.pos;
+            'windows: loop {
+                let start = cursor / 8;
+                let Some(&[a, b, c, d, e, f, g, h]) = bits.data.get(start..start + 8) else {
+                    break;
+                };
+                let mut window = u64::from_be_bytes([a, b, c, d, e, f, g, h]) << (cursor % 8);
+                for _ in 0..3 {
+                    let word = (window >> 47) as usize;
+                    if word >> 15 == 0b10 {
+                        bits.pos = cursor + 2;
+                        return Ok(mask);
+                    }
+                    let (width, run, level) = vlc::b14(word);
+                    if level == 0 {
+                        // An escape can extend past this window. Resume at
+                        // its original position, including on invalid input.
+                        bits.pos = cursor;
+                        let Some((run, level)) = vlc::ac::<MPEG1>(bits, false)? else {
+                            return Ok(mask);
+                        };
+                        pos += 1 + run;
+                        let &index = scan.get(pos).ok_or(DecodeError::InvalidVlc)?;
+                        block[index] = level;
+                        mask |= 1 << index;
+                        cursor = bits.pos;
+                        continue 'windows;
+                    }
+                    cursor += usize::from(width);
+                    pos += usize::from(run) + 1;
+                    let Some(&index) = scan.get(pos) else {
+                        bits.pos = cursor;
+                        return Err(DecodeError::InvalidVlc);
+                    };
+                    block[index] = level;
+                    mask |= 1 << index;
+                    window <<= width;
+                }
+            }
+            bits.pos = cursor;
+        }
         while let Some((run, level)) =
             vlc::ac::<MPEG1>(bits, self.intra && self.pic.intra_vlc_format)?
         {

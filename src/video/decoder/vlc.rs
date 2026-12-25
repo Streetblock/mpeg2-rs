@@ -240,6 +240,7 @@ pub(super) fn motion_vector(
 
 // §7.2.2.2. A non-intra block cannot start with EOB. Instead the prefix
 // 1 carries a sign bit for (run 0, level ±1). Other codes use Table B.14.
+#[cfg_attr(target_pointer_width = "64", inline(always))]
 pub(super) fn first_coefficient<const MPEG1: bool>(
     bits: &mut Bits<'_>,
 ) -> Result<(usize, i32), DecodeError> {
@@ -340,7 +341,10 @@ const LONG: [[(u8, u8); 16]; 5] = [
 // Each entry holds the total length, run and signed level. The first
 // 11 bits cover every short code including its sign. Long codes have
 // at least seven leading zeros, leaving ten bits of the 17-bit window.
-type Entry = (u8, u8, i8);
+// Four-byte stride for indexed loads in the VLC loop.
+#[derive(Clone, Copy)]
+#[cfg_attr(target_pointer_width = "64", repr(align(4)))]
+struct Entry(u8, u8, i8);
 const SHORT_SIZE: usize = 1 << 11;
 const LONG_SIZE: usize = 1 << 10;
 type AcTable = [Entry; SHORT_SIZE + LONG_SIZE];
@@ -355,13 +359,13 @@ const fn fill(table: &mut AcTable, base: usize, bits: u8, code: Code) {
         assert!(table[base + i].0 == 0);
         let negative = i & (1 << (bits - length)) != 0;
         let value = level as i8;
-        table[base + i] = (length, run, if negative { -value } else { value });
+        table[base + i] = Entry(length, run, if negative { -value } else { value });
         i += 1;
     }
 }
 
 const fn prefixes(codes: &[Code], alternate: bool) -> AcTable {
-    let mut table = [(0, 0, 0); SHORT_SIZE + LONG_SIZE];
+    let mut table = [Entry(0, 0, 0); SHORT_SIZE + LONG_SIZE];
     let mut i = 0;
     while i < codes.len() {
         fill(&mut table, 0, 11, codes[i]);
@@ -418,20 +422,34 @@ pub(super) fn ac<const MPEG1: bool>(
 }
 
 #[inline]
-fn decode_ac<const MPEG1: bool>(
-    bits: &mut Bits<'_>,
-    table: &AcTable,
-    word: usize,
-) -> Result<Option<(usize, i32)>, DecodeError> {
+fn lookup(table: &AcTable, word: usize) -> (u8, u8, i32) {
     let index = if word < LONG_SIZE {
         SHORT_SIZE + word
     } else {
         word >> 6
     };
-    let (width, run, level) = table[index];
+    let Entry(width, run, level) = table[index];
+    (width, run, i32::from(level))
+}
+
+// B.14 for a complete window. A zero level leaves escape and invalid
+// prefixes to the checked single-symbol reader.
+#[cfg(target_pointer_width = "64")]
+#[inline]
+pub(super) fn b14(word: usize) -> (u8, u8, i32) {
+    lookup(&ZERO, word)
+}
+
+#[inline]
+fn decode_ac<const MPEG1: bool>(
+    bits: &mut Bits<'_>,
+    table: &AcTable,
+    word: usize,
+) -> Result<Option<(usize, i32)>, DecodeError> {
+    let (width, run, level) = lookup(table, word);
     if level != 0 {
         bits.skip(width)?;
-        return Ok(Some((usize::from(run), i32::from(level))));
+        return Ok(Some((usize::from(run), level)));
     }
     if run == INVALID {
         return Err(if bits.remaining() < usize::from(width) {
@@ -820,6 +838,41 @@ mod tests {
             exact(escape, 24, first_coefficient::<false>),
             Err(InvalidVlc)
         );
+    }
+
+    #[test]
+    fn b14_escape_crosses_the_last_bit_of_a_full_window() {
+        let mode = super::super::BlockMode {
+            pic: crate::video::picture(&[0, 0x17, 0xff, 0xfb, 0x80]).unwrap(),
+            intra: false,
+            field_dct: false,
+            scale: 16,
+            pattern: 0x20,
+        };
+        // At offset 5 the first +1 leaves 57 bits in the window. Two
+        // 17-bit codes (+18, -18) leave only 23 bits for a 24-bit escape.
+        let pair = (0b10_u128 << 34) | (32 << 17) | 33;
+        let escape = (1 << 18) | (58 << 12) | 3;
+        let prefix = ((pair << 24) | escape) << 63;
+        let decode = |suffix: u128, len: usize| {
+            let bytes = (prefix | (suffix << 60)).to_be_bytes();
+            let mut bits = Bits {
+                data: &bytes[..len],
+                pos: 5,
+            };
+            let mut block = [0; 64];
+            let mut dc = 0;
+            let mask = mode.coefficients::<false>(&mut bits, true, &mut dc, &mut block);
+            (mask, bits.pos, block)
+        };
+        let (mask, end, block) = decode(0b100, 16); // EOB
+        assert_eq!(mask, Ok(1 | (1 << 8) | (1 << 9) | (1 << 63)));
+        assert_eq!(end, 67);
+        assert_eq!((block[0], block[8], block[9], block[63]), (1, 18, -18, 3));
+        let (overrun, end, partial) = decode(0b110, 16); // extra coefficient
+        assert_eq!((overrun, end, partial), (Err(InvalidVlc), 68, block));
+        let (short, end, partial) = decode(0b100, 8); // incomplete level
+        assert_eq!((short, end, partial[63]), (Err(Truncated), 53, 0));
     }
 
     #[test]

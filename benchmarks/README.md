@@ -1263,6 +1263,151 @@ einzelner AC-Koeffizienten, vorgezogene Rundungsadditionen und ein
 separater Zweig für das Vorzeichen der Paritätskorrektur keinen
 konsistenten zusätzlichen Vorteil.
 
+#### Bitleser und VLC nach der Blockrekonstruktion
+
+In `bc62fa3` entfällt bei den Filmen fast ein Drittel der CPU-Stichproben
+auf Bitzugriffe, variable Codes und das Eintragen der Koeffizienten.
+Die Vorschau allein erklärt jeweils rund 4,4 %. Bei jedem AC-Code werden
+auch Tabellenindex, Verbrauch und Zielposition neu bestimmt. Die nächste
+Vorschau hängt von der gerade ermittelten Codelänge ab.
+
+Für die Profile der vollständigen Rust-Kette lief gperftools auf CPU 2
+mit 997 Hz. Auf einen Warmlauf folgten 24 Durchläufe je Film, 40 für Ball
+und 23 für SMPTE.
+Die mittlere Systemauslastung betrug 9,2 %. Jede Stichprobe zählt einmal,
+nach der innersten zuordenbaren Projektfunktion einschließlich Inlining.
+Die Zuordnung einzelner Maschinenbefehle zu Quellzeilen ist näherungsweise.
+
+| Anteil an allen CPU-Stichproben | Big Buck Bunny | Tears of Steel | Ball | SMPTE |
+| --- | ---: | ---: | ---: | ---: |
+| Stichproben insgesamt | 13.463 | 10.383 | 4.782 | 6.351 |
+| AC-Tabelle und Auswertung (`decode_ac`) | 8,80 % | 7,25 % | 4,52 % | 16,08 % |
+| Scan, Blockeintrag und Maske | 7,31 % | 6,01 % | 2,53 % | 14,09 % |
+| Bitvorschau einschließlich Slice-Ende | 4,39 % | 4,36 % | 4,14 % | 6,52 % |
+| Prüfen und Weiterschalten (`skip`) | 4,18 % | 3,43 % | 1,67 % | 4,22 % |
+| Weitere VLC-Funktionen, etwa für Bewegung und DC | 4,80 % | 7,18 % | 5,75 % | 2,72 % |
+| **Bitleser, VLC und Koeffizienten einschließlich übriger Aufrufe** | **32,41 %** | **31,06 %** | **20,77 %** | **46,06 %** |
+
+**Lokales 64-Bit-Fenster.** Nach DC bzw. dem ersten
+Inter-Koeffizienten liest der Decoder auf
+64-Bit-Zielen acht vollständige Bytes. Auch bei sieben Bits Versatz
+reichen die verbleibenden 57 Bits für drei reguläre B.14-Codes mit
+Vorzeichen (höchstens 51 Bits). Ein Blockende beendet die Schleife
+sofort. Escape und ungültige Präfixe gehen ab ihrer ursprünglichen
+Bitposition an den Einzeldecoder. Nach einem Escape kann der Decoder
+wieder ein volles Fenster nutzen. Die Scanposition wird für jeden
+Koeffizienten geprüft. Bei weniger als acht Bytes, für B.15 und auf
+32-Bit-Zielen bleibt die Einzeldecodierung erhalten.
+
+Separate Zähler erfassen die Vorschauen für AC-Symbole einschließlich
+Blockende, ohne DC, ersten Inter-Koeffizienten oder Escape-Nutzbits.
+Eine erneute Vorschau im Einzeldecoder für einen Escape zählt mit.
+Die Zeitmessungen liefen jeweils ohne Zähler.
+
+| Motiv | Symbole in B.14 | Vorschauen im neuen Decoder | Rückgang | Fenster mit drittem Zugriff |
+| --- | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 18.859.257 | 7.612.297 | 59,64 % | 71,9 % |
+| Tears of Steel | 12.000.436 | 5.084.913 | 57,63 % | 66,0 % |
+| Ball | 2.162.087 | 1.514.444 | 29,95 % | 30,8 % |
+| SMPTE | 18.067.770 | 6.819.926 | 62,25 % | 85,4 % |
+
+Bei den Filmen gelangen nur 0,57 % bzw. 0,70 % der Symbole wegen eines
+kurzen Slice-Rests in die Einzelschleife. Keiner dieser vier Ströme
+verwendet B.15. Der Decoder richtet die Tabelleneinträge auf 64-Bit-Zielen
+an vier Bytes aus. Beide Tabellen zusammen wachsen von 18 auf 24 KiB
+konstanten Speicher. Der Decoder benötigt dafür weder Heap-Speicher
+noch `unsafe` oder neue Abhängigkeiten.
+
+Im untersuchten x86-64-Build entrollt LLVM die drei Zugriffe. Ein
+`bswap` bereitet das 64-Bit-Wort vor, danach wird es im Register um
+die jeweilige Codelänge verschoben. Bei drei Bytes pro Eintrag errechnet
+ein zusätzliches `lea` den dreifachen Index. Mit vier Bytes steht der
+Faktor direkt in der Speicheradresse. Breite, Nullenlauf und Pegel werden
+weiter einzeln gelesen. Die `.text`-Sektion des Plugins wächst in diesem
+Build um 800 Bytes. Der nächste Tabellenindex hängt weiterhin von der
+vorigen Codelänge ab.
+
+**Varianten im Decoderkern.** Ein früher Versuch mit einem zweiten kurzen
+Code aus der 32-Bit-Vorschau brachte in Kurzläufen mit jeweils 24 Bildern
+bei den Filmen +2,18 % und +1,89 %. Bei SMPTE und einem I/P/B-Strom
+sank der Durchsatz um 7,76 % bzw. 8,32 %. Diese Variante wurde verworfen.
+
+Für den Vergleich der 64-Bit-Varianten wurden die vollständigen Ströme
+vorab in Bilder zerlegt. Ein Durchlauf zum Aufwärmen ging der Zeitmessung
+mit `DisplayDecoder` voraus. Je Motiv liefen acht Runden auf CPU 2 in
+rotierender und umgekehrter Reihenfolge. Die erste Ergebnisspalte
+vergleicht die neue Version mit `bc62fa3`. Die beiden rechten Spalten
+vergleichen sie direkt mit jeweils einer Abwandlung, bei der entweder
+die Einträge drei Bytes belegen oder nur zwei Codes ins Fenster genommen
+werden. Alle Angaben sind paarweise Mediane der Durchsatzänderung mit
+MAD in Prozentpunkten. Die Spalten lassen sich nicht addieren.
+
+| Motiv | Gegen Basis | Gegen 3 statt 4 Bytes | Gegen 2 statt 3 Codes |
+| --- | ---: | ---: | ---: |
+| Big Buck Bunny | +6,88 % (1,13) | +0,71 % (1,49) | +1,86 % (1,68) |
+| Tears of Steel | +6,30 % (1,39) | −0,57 % (1,61) | +0,19 % (1,86) |
+| Ball | +2,74 % (0,62) | +1,24 % (1,22) | +1,31 % (0,35) |
+| SMPTE | +18,61 % (0,50) | +4,81 % (0,57) | +3,93 % (0,40) |
+| I/P/B | +12,74 % (0,33) | +2,85 % (0,57) | +2,59 % (0,58) |
+| Interlaced | +14,75 % (0,57) | +2,78 % (0,44) | +2,50 % (0,18) |
+| Rauschen | +23,14 % (0,05) | +5,28 % (0,13) | +5,31 % (0,18) |
+| Ball, MPEG-1 | +3,10 % (0,64) | +1,01 % (0,53) | +1,09 % (0,98) |
+
+Bei beiden Filmen lag die neue Version in allen acht Runden vor der Basis.
+Der isolierte Vorteil der größeren Tabellen liegt dort innerhalb der
+Streuung. Für SMPTE, Rauschen, I/P/B und Interlaced lohnen sich auf
+diesem Rechner sowohl die vier Bytes pro Eintrag als auch der dritte
+Code. Auf anderen Architekturen liegen nur Build-Prüfungen vor.
+
+**Vollständige GStreamer-Kette.** Vergleich von `bc62fa3` mit dem
+64-Bit-Fenster unter Linux x86-64, Core i9-13900H, CPU 2, rustc 1.100.1
+und LLVM 23.1.5. Pro Motiv liefen zwölf Messpaare mit wechselnder
+Reihenfolge. Beide Builds lieferten für alle 750 Bilder je Motiv gleiche
+PTS und SHA-256-Prüfsummen. Die Tabelle zeigt Mediane. Die Änderung ist
+der Median der zwölf einzelnen Verhältnisse, jeweils mit MAD in
+Prozentpunkten. Sie kann daher vom Verhältnis der beiden Mediane abweichen.
+
+| Motiv | Bilder/s Basis → 64 Bit | Durchsatz paarweise | CPU-µs/Bild Basis → 64 Bit | Spitzen-RSS in KiB Basis → 64 Bit |
+| --- | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 1.123 → 1.196 | +3,83 % (1,88) | 890,28 → 836,27 | 41.564 → 41.632 |
+| Tears of Steel | 1.523 → 1.610 | +4,92 % (1,03) | 656,17 → 620,67 | 41.306 → 41.300 |
+| Ball | 5.901 → 5.971 | +1,14 % (2,15) | 169,35 → 167,36 | 41.106 → 41.148 |
+| SMPTE | 2.487 → 2.890 | +14,67 % (1,93) | 401,76 → 345,77 | 41.248 → 41.308 |
+
+Die mittlere Systemauslastung betrug 18,3 %, auf dem zweiten logischen
+Prozessor desselben Kerns 4,1 %. Beim Ball und beim Spitzen-RSS aller
+Motive bleibt die Änderung innerhalb der Streuung. Eine erste Serie bei
+79,5 % Systemlast wurde getrennt ausgewertet. Dort betrug die Streuung
+bei Tears of Steel 10,19 Prozentpunkte gegenüber +2,91 % Durchsatz.
+
+Im separaten Vergleich mit `avdec_mpeg2video max-threads=1` erreichte
+der Decoder bei Big Buck Bunny 1.363 gegenüber 1.733 Bildern/s (paarweise
+−22,38 %, MAD 1,28 Prozentpunkte). Bei Tears of Steel waren es 1.833
+gegenüber 2.302 Bildern/s (−20,28 %, MAD 0,75). Mit unserem Demuxer und
+Parser vor libav erreichte die Hybridkette 1.771 bzw. 2.320 Bilder/s.
+Alle drei Ketten lieferten die gleichen PTS. Die zwölf Durchläufe pro
+Kette und Film liefen bei durchschnittlich 14,6 % Systemauslastung.
+
+**Verbleibende Kosten.** In separaten Profilen des neuen Decoders über je
+17 Durchläufe sank der Anteil von Bitlesen, VLC und Koeffizienten
+auf jeweils 27,2 % (2.477 von 9.118 bzw. 1.954 von 7.191 Stichproben).
+Allein das Eintragen der Blockwerte und die Maske machten noch 4,4 %
+bzw. 4,3 % aus. Inverse Quantisierung und IDCT zusammen erreichten
+40,1 % bzw. 33,2 %. Die Anteile beziehen sich auf die jeweilige
+Gesamtlaufzeit.
+
+**Korrektheit.** Acht MPEG-1/2-Elementarströme ergaben dieselben
+3.810 I420-Bilder wie `bc62fa3`. Statische und dynamische Prüfungen der
+beiden Filme liefen über jeweils 750 Bilder. Ein separater Test verglich
+die Blockschleife mit der bisherigen Einzeldecodierung bei 26.214.390
+Präfixfällen, 65.536 längeren, deterministisch erzeugten Eingaben und
+gezielten Grenzfällen. Beide Wege nutzen dieselben Einzelsymbolfunktionen.
+Verglichen wurden Rückgabewert oder Fehler, Bitposition, DC-Prädiktor
+und alle 64 Blockwerte einschließlich Teilergebnissen. Ein Regressionstest
+prüft zwei 17-Bit-Codes und einen Escape, dessen letztes Bit außerhalb
+des Fensters liegt. Er prüft auch einen unvollständig übertragenen
+Pegelwert und eine Überschreitung der letzten Scanposition.
+
 #### Vergleich wiederholen
 
 Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
@@ -1270,8 +1415,9 @@ Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
 eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
 zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
 Die Messläufe gehen wie oben direkt an `fakesink`. Die Befehle vergleichen
-Variante C mit `6f14e3b`. Für die Sparse-IDCT im Checkout von `6f14e3b`
-die Basis `base=004a229` wählen. Für den Vergleich der
+das 64-Bit-Fenster mit `bc62fa3`. Für Variante C im Checkout von
+`bc62fa3` die Basis `base=6f14e3b` wählen. Für die Sparse-IDCT im Checkout
+von `6f14e3b` die Basis `base=004a229` wählen. Für den Vergleich der
 Bewegungskompensation im Checkout von `004a229` die Basis `base=14a87ee`
 wählen. Für den IDCT-Vergleich im Checkout von `14a87ee` die Basis
 `base=fcec5c0` und für die zweite Serie `--rounds 24` wählen.
@@ -1283,7 +1429,7 @@ und `cpu=6` setzen. Die früheren Messungen liefen mit `--rounds 12`.
 
 ```sh
 work=$(mktemp -d)
-base=6f14e3b
+base=bc62fa3
 cpu=2
 mkdir "$work/base"
 git archive "$base" | tar -x -C "$work/base"
