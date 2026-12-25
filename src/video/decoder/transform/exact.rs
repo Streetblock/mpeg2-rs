@@ -1,6 +1,6 @@
 //! Bit-exact checks against a full two-dimensional Q23 matrix product.
 use super::super::{BlockMode, Matrices, static_check::Oracle};
-use super::{axis, idct_samples, reconstruct, residual};
+use super::{ALTERNATE, ZIGZAG, axis, idct_samples, inter_block, intra_block, sparse};
 
 fn direct(block: &[i32; 64]) -> [i64; 64] {
     // bounds.rs checks the individual basis weights. Here every output
@@ -51,16 +51,82 @@ fn raw_samples_match_full_q23_product() {
 }
 
 #[test]
+fn sparse_samples_match_full_q23_product() {
+    // Weight 16 and scale 1 preserve all signed inter levels before
+    // mismatch control. Compare raw samples before either output clamp.
+    let check = |mut block: [i32; 64], mask| {
+        let mut expected = block;
+        if expected.iter().sum::<i32>() & 1 == 0 {
+            expected[63] ^= 1;
+        }
+        let raw = sparse::samples::<false, _>(mask, &mut block, &[16; 64], 1, 0, |v| v);
+        assert_eq!(block, expected);
+        assert_eq!(raw, direct(&expected), "{expected:?}");
+    };
+    for k in 0..64 {
+        let mut block = [0; 64];
+        block[k] = -2048;
+        check(block, 1 << k);
+    }
+    // Each prefix adds one frequency. Exercise DC with the mismatch term,
+    // single rows and columns, and separated rows with and without DC.
+    for positions in [
+        [0, 63, 1, 8, 36],
+        [63, 0, 56, 7, 9],
+        [7, 3, 1, 5, 0],
+        [56, 24, 8, 40, 0],
+        [10, 11, 45, 46, 63],
+        [9, 27, 36, 52, 61],
+    ] {
+        for values in [
+            [4, -1, 1, -2048, 2047],
+            [-4, 1, -1, 2047, -2048],
+            [-2048, 2047, -7, 3, -1],
+            [2047, -2048, 7, -3, 1],
+        ] {
+            let mut block = [0; 64];
+            let mut mask = 0;
+            for (k, value) in positions.into_iter().zip(values) {
+                block[k] = value;
+                mask |= 1 << k;
+                check(block, mask);
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_inter_dc_rounding_matches_dense_for_every_level() {
+    for dc in -2048..=2047 {
+        let mut block = [0; 64];
+        block[0] = dc;
+        let raw = sparse::samples::<false, _>(1, &mut block, &[16; 64], 1, 0, |v| v);
+        let mut expected = [0; 64];
+        expected[0] = dc;
+        expected[63] = 1 ^ (dc & 1);
+        assert_eq!(block, expected);
+        assert_eq!(raw, idct_samples(&expected, |v| v), "dc = {dc}");
+    }
+}
+
+#[test]
 fn inverse_quantisation_matches_static_oracle() {
     fn check<const MPEG1: bool>(scale: i32, precision: u8) {
         let mut pic = crate::video::picture(&[0, 0x17, 0xff, 0xfb, 0x80]).unwrap();
         pic.intra_dc_precision = precision;
-        let custom = core::array::from_fn(|i| [1, 15, 16, 31, 255][i % 5]);
-        for (intra, inter) in [(true, [16; 64]), (false, [16; 64]), (false, custom)] {
-            let matrices = Matrices {
-                inter,
-                ..Matrices::default()
-            };
+        let standard = Matrices::default();
+        let weights = core::array::from_fn(|i| [1, 15, 16, 31, 255][i % 5]);
+        let mut custom = Matrices {
+            intra: weights,
+            inter: weights,
+        };
+        custom.intra[0] = 8;
+        for (intra, matrices) in [
+            (true, &standard),
+            (false, &standard),
+            (true, &custom),
+            (false, &custom),
+        ] {
             let mode = BlockMode {
                 pic,
                 intra,
@@ -68,24 +134,63 @@ fn inverse_quantisation_matches_static_oracle() {
                 scale,
                 pattern: 0x3f,
             };
+            let check_block = |mut block: [i32; 64]| {
+                if intra {
+                    block[0] = (127 << precision) + 1;
+                }
+                let mask = block
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |mask, (k, &v)| mask | (u64::from(v != 0) << k));
+                let expected = Oracle::coefficients::<MPEG1>(block, &mode, matrices);
+                let raw = direct(&expected);
+                if !MPEG1 && mask.count_ones() <= sparse::LIMIT {
+                    let mut levels = block;
+                    let actual = if intra {
+                        sparse::samples::<true, _>(
+                            mask,
+                            &mut levels,
+                            &matrices.intra,
+                            scale,
+                            precision,
+                            |v| v,
+                        )
+                    } else {
+                        sparse::samples::<false, _>(
+                            mask,
+                            &mut levels,
+                            &matrices.inter,
+                            scale,
+                            0,
+                            |v| v,
+                        )
+                    };
+                    assert_eq!(levels, expected);
+                    assert_eq!(actual, raw);
+                }
+                let samples = if intra {
+                    intra_block::<MPEG1>(mask, &mut block, &matrices.intra, scale, precision)
+                        .map(i64::from)
+                } else {
+                    inter_block::<MPEG1>(mask, &mut block, &matrices.inter, scale).map(i64::from)
+                };
+                assert_eq!(block, expected);
+                let low = if intra { 0 } else { -256 };
+                assert_eq!(samples, raw.map(|v| v.clamp(low, 255)));
+            };
             for stride in [1, 8, 21, 63, 64] {
                 let mut block = [0; 64];
                 for (i, c) in block.iter_mut().step_by(stride).enumerate() {
                     *c = [-3, 1, -1, 255, -255, 7, 0][i % 7];
                 }
-                if intra {
-                    block[0] = (127 << precision) + 1;
+                check_block(block);
+            }
+            for scan in [ZIGZAG, ALTERNATE] {
+                let mut block = [0; 64];
+                for (i, &k) in scan[..=sparse::LIMIT as usize].iter().enumerate() {
+                    block[k] = [1, -1, 255, -255, -3, 7][i % 6];
+                    check_block(block);
                 }
-                let expected = Oracle::coefficients::<MPEG1>(block, &mode, &matrices);
-                let samples = if intra {
-                    reconstruct::<MPEG1>(&mut block, &matrices.intra, scale, precision)
-                        .map(i64::from)
-                } else {
-                    residual::<MPEG1>(&mut block, &matrices.inter, scale).map(i64::from)
-                };
-                assert_eq!(block, expected);
-                let low = if intra { 0 } else { -256 };
-                assert_eq!(samples, direct(&block).map(|v| v.clamp(low, 255)));
             }
         }
     }

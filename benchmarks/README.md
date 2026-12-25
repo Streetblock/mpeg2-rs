@@ -985,8 +985,7 @@ Ein separater Lauf von `14a87ee` zählte die Blöcke unmittelbar vor der
 inversen Quantisierung, nach dem direkten Füllen ganzzahliger DC-Blöcke.
 Die Filme erfordern pro Bild etwa fünf- bis siebenmal so viele IDCTs wie
 SMPTE. Die letzte Spalte zählt die Inter-Blöcke mit höchstens vier
-Koeffizienten ungleich null vor der Rückquantisierung. Gerade diese
-dünn besetzten Blöcke lohnen sich für die nächste Untersuchung.
+Koeffizienten ungleich null vor der Rückquantisierung.
 
 | Motiv | Intra-Blöcke mit IDCT | Inter-Blöcke mit IDCT | IDCTs pro Bild | Inter mit höchstens vier Werten |
 | --- | ---: | ---: | ---: | ---: |
@@ -1054,6 +1053,106 @@ Film-Elementarströmen ergab folgende absolute Abweichungen für die
 | Big Buck Bunny | 3 / 3 / 2 | 0,017030 / 0,015631 / 0,014627 |
 | Tears of Steel | 3 / 2 / 2 | 0,011692 / 0,011447 / 0,011082 |
 
+#### Sparse-IDCT und inverse Quantisierung
+
+Ausgangspunkt ist `004a229`. Der Decoder markiert beim Lesen der
+Koeffizienten die belegten Positionen in einer 64-Bit-Maske. Die Bits
+entsprechen der Position im 8×8-Block nach Anwendung der Scanreihenfolge.
+Bei MPEG-2 mit bis zu 16 codierten Positionen kombiniert der Decoder
+inverse Quantisierung und IDCT. Er berechnet für jede belegte Position
+nur den Beitrag zum oberen linken 4×4-Quadranten. Die anderen drei
+ergeben sich durch Spiegeln mit Vorzeichenwechsel bei ungeraden
+Frequenzen. Die vorberechneten Gewichte belegen 8 KiB. Sie entstehen
+beim Übersetzen aus denselben Q23-Konstanten wie die separierbare IDCT.
+Nach Sättigung und Paritätskorrektur wird nur einmal gerundet.
+Bei mehr als 16 Positionen und für MPEG-1 bleibt die separierbare IDCT.
+
+Im Vorversuch mit den Grenzen 12, 16 und 24 lieferte 16 bei beiden
+Filmausschnitten den höchsten Durchsatz im Decoderkern. Die Grenze ist
+eine Optimierung für diese Messumgebung. Eine getrennte Zählung nach dem
+direkten Füllen ganzzahliger Intra-DC-Blöcke ergab die folgenden Anteile.
+Der Intra-DC-Wert zählt auch dann als belegt, wenn er null ist.
+Eine nachträgliche Paritätskorrektur erhöht die Zahl der markierten
+Positionen nicht.
+
+| Motiv | Blöcke mit IDCT | Davon mit bis zu 16 Positionen | Anteil |
+| --- | ---: | ---: | ---: |
+| Big Buck Bunny | 2.522.519 | 2.207.206 | 87,5 % |
+| Tears of Steel | 1.823.841 | 1.654.603 | 90,7 % |
+| Ball | 121.389 | 89.111 | 73,4 % |
+| SMPTE | 366.888 | 56.388 | 15,4 % |
+| Rauschen | 237.600 | 1 | < 0,001 % |
+
+Die vollständige GStreamer-Kette lief je Motiv in zwölf Messpaaren
+mit wechselnder Reihenfolge auf CPU 2. Die mittlere CPU-Auslastung des
+Gesamtsystems betrug 10,5 %. Die Tabelle zeigt Mediane pro Build und
+die paarweisen Änderungen mit MAD in Prozentpunkten. Bei SMPTE liegt
+die Änderung innerhalb der Streuung. Beim Spitzen-RSS blieb der
+Unterschied in den Medianen bei allen Motiven unter 100 KiB.
+
+| Motiv | Bilder/s vorher → nachher | Durchsatz | µs CPU/Bild vorher → nachher | CPU-Zeit pro Bild | Spitzen-RSS in KiB vorher → nachher |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 998 → 1.211 | +20,94 % (0,57) | 988,14 → 818,53 | −17,27 % (0,11) | 41.680 → 41.652 |
+| Tears of Steel | 1.305 → 1.579 | +20,92 % (0,34) | 766,05 → 633,40 | −17,29 % (0,22) | 41.370 → 41.276 |
+| Ball | 6.187 → 6.318 | +2,50 % (0,36) | 161,57 → 158,26 | −2,41 % (0,32) | 41.178 → 41.192 |
+| SMPTE | 2.711 → 2.719 | +0,53 % (0,73) | 368,58 → 367,79 | −0,56 % (0,67) | 41.278 → 41.234 |
+
+Ein separater Test mit vorab getrennten Bildern prüfte den ungünstigen
+Fall fast durchgehend dichter Blöcke. Beim Rauschmuster sank der
+Durchsatz von `DisplayDecoder` in acht Messpaaren von 1.427 auf 1.423
+Bilder/s (−0,30 %, MAD 0,10 Prozentpunkte). Der Decoder muss die Maske
+auch dann aufbauen und auswerten, wenn er anschließend die separierbare
+IDCT verwendet. In dieser Sequenz profitierte nur ein Block vom neuen
+Pfad. Während der späteren Motive stieg die Systemauslastung auf über
+90 %. Daher folgte eine Wiederholung aller acht Motive mit je sechs
+Messpaaren bei durchschnittlich 20,4 % Systemauslastung.
+
+| Motiv | Bilder/s im Decoderkern vorher → nachher | Durchsatz paarweise (MAD in Prozentpunkten) |
+| --- | ---: | ---: |
+| Big Buck Bunny | 1.080 → 1.315 | +21,96 % (0,91) |
+| Tears of Steel | 1.392 → 1.712 | +23,15 % (1,63) |
+| Ball | 8.030 → 8.189 | +2,06 % (1,99) |
+| SMPTE | 3.077 → 3.091 | −0,56 % (2,64) |
+| I/P/B | 8.301 → 8.407 | +1,31 % (0,06) |
+| Zeilensprung | 8.041 → 8.206 | +2,01 % (0,52) |
+| Rauschen | 1.408 → 1.396 | −0,10 % (1,05) |
+| Ball, MPEG-1 | 16.518 → 16.653 | +0,99 % (0,93) |
+
+Separate CPU-Profile mit je 17 Durchläufen der vollständigen Rust-Kette
+zeigen weiterhin zwei Schwerpunkte. Bei Big Buck Bunny entfallen 32,7 %
+der Stichproben auf inverse Quantisierung und IDCT, 27,6 % auf Bitzugriff
+und VLC. Bei Tears of Steel sind es 28,9 % und 25,8 %. Die Anteile sind
+wegen Inlining und wechselnder Systemlast nur Richtwerte.
+
+In der getrennten Messung mit je zwölf Durchläufen der drei
+Wiedergabeketten auf CPU 2 sank der Durchsatzabstand zur Referenz mit
+einem libav-Decoder-Thread bei beiden Filmen um rund elf Prozentpunkte.
+Die Hybridkette verwendet wie oben unseren Demuxer und Parser mit libav.
+Alle drei Ketten lieferten dieselben Zeitstempel.
+
+| Film | Rust, Bilder/s | Hybrid, Bilder/s | Referenz, Bilder/s | Rust relativ zur Referenz (MAD in Prozentpunkten) | Spitzen-RSS Rust / Referenz in KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 1.230 | 1.896 | 1.869 | −34,14 % (0,48) | 41.562 / 79.820 |
+| Tears of Steel | 1.581 | 2.361 | 2.343 | −32,40 % (0,36) | 41.244 / 79.480 |
+
+Die Rohbilder der acht MPEG-1/2-Elementarströme waren gegenüber
+`004a229` bytegleich (3.810 Bilder). In den vier TS-Strömen stimmten
+alle 3.000 PTS und SHA-256-Bildprüfsummen überein. Die Abweichungen
+zu libav auf den Film-Elementarströmen blieben unverändert. Die Tests
+prüfen beide Scanreihenfolgen, eigene Quantisierungsmatrizen, den
+Übergang zum dichten Pfad und alle 4.096 möglichen rekonstruierten
+Inter-DC-Werte. Vor der Begrenzung auf den Ausgabebereich vergleichen
+sie die Sparse-IDCT mit einem vollständigen zweidimensionalen
+Q23-Matrixprodukt.
+
+Die [statische Prüfung](CONFORMANCE.md) mit kontrollierten Referenzbildern
+lief für beide Filme über je 750 Bilder. Alle exakt zu rekonstruierenden
+Samples stimmten überein. Bei Big Buck Bunny wichen 504 von 161.441.216
+Samples mit IDCT von der Gleitkommareferenz ab, bei Tears of Steel
+257 von 116.725.824. Die maximale Differenz betrug jeweils eine Stufe.
+Die dynamische Prüfung bestätigte für beide Filme die Bilddaten und das
+nominale Zeitraster des Plugins gegenüber dem Decoderkern.
+
 #### Vergleich wiederholen
 
 Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
@@ -1061,9 +1160,11 @@ Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
 eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
 zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
 Die Messläufe gehen wie oben direkt an `fakesink`. Die Befehle vergleichen
-den aktuellen Arbeitsstand mit `14a87ee`. Für den IDCT-Vergleich im
-Checkout von `14a87ee` die Basis `base=fcec5c0` und für die zweite Serie
-`--rounds 24` wählen. Für den Bitleser-Vergleich
+den aktuellen Arbeitsstand mit `004a229`. Für den Vergleich der
+Bewegungskompensation im Checkout von `004a229` die Basis `base=14a87ee`
+wählen. Für den IDCT-Vergleich im Checkout von `14a87ee` die Basis
+`base=fcec5c0` und für die zweite Serie `--rounds 24` wählen.
+Für den Bitleser-Vergleich
 im Checkout von `fcec5c0` die Basis `base=cf7f183` wählen, für den
 AC-Vergleich bei `cf7f183` die Basis `base=ed88749`. Für den ersten
 Vergleich mit M5o im Checkout von `ed88749` die Werte `base=c85d21c`
@@ -1071,7 +1172,7 @@ und `cpu=6` setzen. Die früheren Messungen liefen mit `--rounds 12`.
 
 ```sh
 work=$(mktemp -d)
-base=14a87ee
+base=004a229
 cpu=2
 mkdir "$work/base"
 git archive "$base" | tar -x -C "$work/base"
@@ -1111,20 +1212,29 @@ MPEG-2-Codierung erfolgen jeweils vor der Messung.
 
 Für ein separates CPU-Profil mit `libprofiler.so.0` kann man den
 Generator und die Pipeline aus demselben Skript verwenden. Die Profile
-bleiben mit dem zugehörigen Build im temporären Verzeichnis.
+bleiben mit dem zugehörigen Build im temporären Verzeichnis. Das Beispiel
+misst die Basis. Für den neuen Build `GST_PLUGIN_PATH_1_0` auf
+`"$PWD/target/release"` setzen und den Befehl wiederholen.
+Die beiden Filme werden nur einbezogen, wenn die I420-Dateien vorliegen.
 
 ```sh
 GST_PLUGIN_PATH_1_0="$work/base/target/release" CPUPROFILE_FREQUENCY=997 \
   PYTHONPATH=benchmarks taskset -c "$cpu" /usr/bin/python3 - "$work" <<'PY'
-import ctypes, os, sys
+import ctypes, os, sys, tempfile
 from pathlib import Path
 import playback
 
 profiler = ctypes.CDLL("libprofiler.so.0")
-for name, rounds in [("ball", 40), ("smpte", 23)]:
-    folder = Path(sys.argv[1]) / name
-    folder.mkdir()
-    path = playback.generate(folder, name)
+work = Path(sys.argv[1])
+inputs = [("ball", 40, None), ("smpte", 23, None)]
+for name in ("bbb", "steel"):
+    raw = work / f"{name}.i420"
+    if raw.is_file():
+        inputs.append((name, 17, raw))
+for name, rounds, raw in inputs:
+    folder = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=work))
+    print(folder, flush=True)
+    path = playback.generate(folder, name, raw)
     playback.play(path, "rust", True)
     if not profiler.ProfilerStart(os.fsencode(folder / "cpu.prof")):
         raise RuntimeError("ProfilerStart failed")

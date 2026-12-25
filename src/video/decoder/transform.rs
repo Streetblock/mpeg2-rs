@@ -52,9 +52,40 @@ pub(super) fn quantiser_scale(code: u8, nonlinear: bool) -> i32 {
     }
 }
 
+mod sparse;
+
+pub(super) fn intra_block<const MPEG1: bool>(
+    mask: u64,
+    block: &mut [i32; 64],
+    matrix: &[u8; 64],
+    scale: i32,
+    precision: u8,
+) -> [u8; 64] {
+    if !MPEG1 && mask.count_ones() <= sparse::LIMIT {
+        sparse::samples::<true, _>(mask, block, matrix, scale, precision, |v| {
+            v.clamp(0, 255) as u8
+        })
+    } else {
+        reconstruct::<MPEG1>(block, matrix, scale, precision)
+    }
+}
+
+pub(super) fn inter_block<const MPEG1: bool>(
+    mask: u64,
+    block: &mut [i32; 64],
+    matrix: &[u8; 64],
+    scale: i32,
+) -> [i16; 64] {
+    if !MPEG1 && mask.count_ones() <= sparse::LIMIT {
+        sparse::samples::<false, _>(mask, block, matrix, scale, 0, |v| v.clamp(-256, 255) as i16)
+    } else {
+        residual::<MPEG1>(block, matrix, scale)
+    }
+}
+
 /// Convert the predicted DC value and signed levels to intra samples.
 /// The input block is scratch space for the reconstructed coefficients.
-pub(super) fn reconstruct<const MPEG1: bool>(
+fn reconstruct<const MPEG1: bool>(
     block: &mut [i32; 64],
     matrix: &[u8; 64],
     scale: i32,
@@ -88,11 +119,7 @@ pub(super) fn reconstruct<const MPEG1: bool>(
 // H.262 §§7.4.2.3–7.4.4. Non-intra blocks code all 64 coefficients
 // alike, including position zero. The offset has the sign of the level.
 // (2 * 2047 + 1) * 255 * 112 fits in i32. Division truncates toward zero.
-pub(super) fn residual<const MPEG1: bool>(
-    block: &mut [i32; 64],
-    matrix: &[u8; 64],
-    scale: i32,
-) -> [i16; 64] {
+fn residual<const MPEG1: bool>(block: &mut [i32; 64], matrix: &[u8; 64], scale: i32) -> [i16; 64] {
     if MPEG1 {
         mpeg1_inverse(block, matrix, scale, false);
         return idct_samples(block, |v| v.clamp(-256, 255) as i16);

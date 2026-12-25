@@ -823,6 +823,45 @@ mod tests {
     }
 
     #[test]
+    fn coefficient_mask_uses_row_major_positions_after_scanning() {
+        let mut pic = crate::video::picture(&[0, 0x17, 0xff, 0xfb, 0x80]).unwrap();
+        for (alternate, first, third) in [(false, 1, 16), (true, 8, 24)] {
+            pic.alternate_scan = alternate;
+            let decode = |intra, word, len| {
+                let mode = super::super::BlockMode {
+                    pic,
+                    intra,
+                    field_dct: false,
+                    scale: 16,
+                    pattern: 0x20,
+                };
+                let mut block = [0; 64];
+                let mut dc = 0;
+                let mask = exact(word, len, |bits| {
+                    mode.coefficients::<false>(bits, true, &mut dc, &mut block)
+                });
+                (mask, block)
+            };
+            // B.14: 0111, 0110, EOB. Both runs skip one coefficient.
+            let (mask, block) = decode(false, 0b0111011010, 10);
+            assert_eq!(mask, Ok((1 << first) | (1 << third)));
+            assert_eq!((block[0], block[first], block[third]), (0, -1, 1));
+
+            // A coded intra DC of zero still counts. AC starts at scan index 1.
+            let (mask, block) = decode(true, 0b10011010, 8);
+            assert_eq!(mask, Ok(1 | (1 << first)));
+            assert_eq!((block[0], block[first]), (0, 1));
+
+            // Escape to index 63. Only EOB may follow.
+            let last = (1 << 18) | (63 << 12) | 3;
+            let (mask, block) = decode(false, (last << 2) | 0b10, 26);
+            assert_eq!(mask, Ok(1 << 63));
+            assert_eq!(block[63], 3);
+            assert_eq!(decode(false, (last << 3) | 0b110, 27).0, Err(InvalidVlc));
+        }
+    }
+
+    #[test]
     fn dc_size_and_both_signs() {
         let y = [
             (4, 3),

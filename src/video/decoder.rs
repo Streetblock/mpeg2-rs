@@ -1086,8 +1086,7 @@ impl Surface<'_> {
             };
             let plane = &mut self.planes[component][y * stride + x..];
             let mut block = [0i32; 64];
-            let last_scan =
-                mode.coefficients::<MPEG1>(bits, luma, &mut dc[component], &mut block)?;
+            let mask = mode.coefficients::<MPEG1>(bits, luma, &mut dc[component], &mut block)?;
             let pitch = stride * step;
             #[cfg(test)]
             if let Some(oracle) = &mut self.oracle {
@@ -1107,7 +1106,7 @@ impl Surface<'_> {
                 // Both scans start at DC. With no AC and an integral sample,
                 // mismatch control adds less than a quarter sample everywhere.
                 // The predictor range was checked while reading the block.
-                if last_scan == 0 && block[0] & ((1 << precision) - 1) == 0 {
+                if mask == 1 && block[0] & ((1 << precision) - 1) == 0 {
                     let sample = (block[0] >> precision) as u8;
                     for line in 0..8 {
                         let start = line * pitch;
@@ -1115,7 +1114,8 @@ impl Surface<'_> {
                     }
                     continue;
                 }
-                let samples = transform::reconstruct::<MPEG1>(
+                let samples = transform::intra_block::<MPEG1>(
+                    mask,
                     &mut block,
                     &self.matrices.intra,
                     mode.scale,
@@ -1126,8 +1126,12 @@ impl Surface<'_> {
                     plane[start..start + 8].copy_from_slice(samples);
                 }
             } else {
-                let diff =
-                    transform::residual::<MPEG1>(&mut block, &self.matrices.inter, mode.scale);
+                let diff = transform::inter_block::<MPEG1>(
+                    mask,
+                    &mut block,
+                    &self.matrices.inter,
+                    mode.scale,
+                );
                 for (line, residual) in diff.as_chunks::<8>().0.iter().enumerate() {
                     let start = line * pitch;
                     for (dst, &d) in plane[start..start + 8].iter_mut().zip(residual) {
@@ -1149,20 +1153,21 @@ struct BlockMode {
 }
 
 impl BlockMode {
-    // Return the last coded scan position, including DC for intra blocks.
+    // Bit i marks a coded coefficient at row-major position i, including intra DC.
     fn coefficients<const MPEG1: bool>(
         &self,
         bits: &mut Bits<'_>,
         luma: bool,
         predictor: &mut i32,
         block: &mut [i32; 64],
-    ) -> Result<usize, DecodeError> {
+    ) -> Result<u64, DecodeError> {
         let scan = if self.pic.alternate_scan {
             &transform::ALTERNATE
         } else {
             &transform::ZIGZAG
         };
         let mut pos = 0;
+        let mut mask = 1u64;
         if self.intra {
             *predictor += vlc::dc(bits, luma)?;
             if !(0..(256 << self.pic.intra_dc_precision)).contains(predictor) {
@@ -1170,12 +1175,14 @@ impl BlockMode {
             }
             block[0] = *predictor;
             if MPEG1 && self.pic.coding_type == 4 {
-                return Ok(0); // No AC or EOB in D pictures (H.262 D.9.6).
+                return Ok(mask); // No AC or EOB in D pictures (H.262 D.9.6).
             }
         } else {
             let (run, level) = vlc::first_coefficient::<MPEG1>(bits)?;
             pos = run;
-            block[scan[pos]] = level; // Six-bit escape run, at most 63.
+            let index = scan[pos]; // Six-bit escape run, at most 63.
+            mask = 1 << index;
+            block[index] = level;
         }
         while let Some((run, level)) =
             vlc::ac::<MPEG1>(bits, self.intra && self.pic.intra_vlc_format)?
@@ -1183,8 +1190,9 @@ impl BlockMode {
             pos += run + 1;
             let &index = scan.get(pos).ok_or(DecodeError::InvalidVlc)?;
             block[index] = level;
+            mask |= 1 << index;
         }
-        Ok(pos)
+        Ok(mask)
     }
 }
 
