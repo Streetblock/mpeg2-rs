@@ -1153,6 +1153,116 @@ Samples mit IDCT von der Gleitkommareferenz ab, bei Tears of Steel
 Die dynamische Prüfung bestätigte für beide Filme die Bilddaten und das
 nominale Zeitraster des Plugins gegenüber dem Decoderkern.
 
+#### Kosten der Sparse-IDCT und Blockrekonstruktion
+
+Für `6f14e3b` haben wir die CPU-Stichproben der vollständigen
+Rust-Wiedergabekette feiner aufgeteilt. Die Messung lief auf CPU 2 des
+i9-13900H mit Rust 1.100.1, LLVM 23.1.5 und dem normalen x86-64-Release-Build
+mit Zeileninformationen. Nach einem Warmlauf folgten bei 997 Hz je 24
+Durchläufe der Filme, 40 beim Ball und 23 bei SMPTE. Jede Stichprobe
+zählt einmal am innersten auflösbaren Aufruf im Projekt. Bei Kopien in
+der C-Laufzeit zählt der Aufrufer. Inlining und die Zuordnung einzelner
+Maschinenbefehle zu Quellzeilen begrenzen die Genauigkeit.
+
+| Anteil an allen CPU-Stichproben | Big Buck Bunny | Tears of Steel | Ball | SMPTE |
+| --- | ---: | ---: | ---: | ---: |
+| Stichproben insgesamt | 15.140 | 12.864 | 5.048 | 6.833 |
+| Sparse-IDCT einschließlich inverser Quantisierung | 24,2 % | 22,8 % | 6,1 % | 1,3 % |
+| Dichte Transformation und Pfadauswahl | 9,2 % | 6,9 % | 4,3 % | 16,6 % |
+| Restwerte zur Vorhersage addieren, begrenzen und schreiben | 9,7 % | 9,8 % | 2,9 % | 2,9 % |
+| Intra-Blöcke füllen und schreiben | 0,9 % | 0,9 % | 1,5 % | 0,7 % |
+| Übrige Blockverwaltung | 3,1 % | 3,3 % | 3,6 % | 1,9 % |
+| Ausgabe in den I420-Puffer des Plugins | 3,4 % | 4,1 % | 16,4 % | 7,0 % |
+| Bitzugriff, VLC und Koeffizienten | 29,9 % | 27,2 % | 19,5 % | 44,4 % |
+| Bewegungskompensation und Vektoren | 11,6 % | 16,5 % | 28,7 % | 12,2 % |
+| Übrige Verarbeitung | 8,1 % | 8,5 % | 17,0 % | 13,1 % |
+
+Die folgende Aufteilung ist in der Zeile zur Sparse-IDCT bereits enthalten.
+Der Nenner bleibt die gesamte Wiedergabekette. Die Zeilen beziehen sich
+auf [sparse.rs](../src/video/decoder/transform/sparse.rs) in `6f14e3b`.
+
+| Arbeitsschritt | Big Buck Bunny | Tears of Steel |
+| --- | ---: | ---: |
+| 16 Basisprodukte pro Position akkumulieren (75–76) | 8,1 % | 7,4 % |
+| Quadranten kombinieren, runden und ablegen (90–105) | 5,1 % | 5,1 % |
+| Ausgabewerte begrenzen (`transform.rs`, 66–67 und 80) | 3,3 % | 3,4 % |
+| Inverse Quantisierung (33–34) | 3,3 % | 2,7 % |
+| Maske durchlaufen und Gruppe wählen (67–74) | 2,0 % | 1,9 % |
+| Paritätskorrektur (79–86) | 0,7 % | 0,6 % |
+| Initialisierung, DC-Sonderfall und übrige Arbeit | 1,7 % | 1,7 % |
+
+**Warum die Addition auffällt.** Im Release-Plugin liegen bei beiden
+Filmen allein rund 9 % der Stichproben auf `decoder.rs:1138`. Die
+Disassemblierung zeigt 64 einzeln ausgeführte Additionen mit bedingten
+Kopien für die Sättigung. Variante A verschiebt die unveränderte Schleife
+in eine eigene Funktion `add_block` mit `#[inline(never)]`. LLVM erzeugt
+auf diesem Rechner je Zeile ein `paddw` und ein `packuswb` für acht
+Pixel. Die Schleife benötigt weder Intrinsics noch `unsafe`. Die Wahl
+der Maschinenbefehle hängt von Compiler und Zielplattform ab.
+
+Variante B kombiniert A mit einem Versuch zur Begrenzung der Inter-Restwerte.
+Die Sparse-IDCT gibt dabei gerundete `i16` zurück. Erst die Summe mit der
+Vorhersage wird auf 0 bis 255 begrenzt. Für jede Vorhersage in diesem
+Bereich liefert das dasselbe Pixel wie eine zusätzliche vorangehende
+Begrenzung des Restwerts auf −256 bis 255. Bei höchstens 16 Positionen
+plus Paritätskorrektur, Koeffizientenbeträgen bis 2.048 und Achsgewichten
+unter 1/2 liegt der Betrag nach Rundung bei höchstens 8.704. Damit passt
+auch die Summe in `i16`. Ein separater Test verglich alle 4.456.704
+Kombinationen dieses Bereichs mit den 256 Vorhersagewerten. B ändert den
+internen Wertebereich von `inter_block`.
+
+Der Decoder verwendet Variante C. Sie übernimmt die separate Addition
+aus A. Wie in B passen die gerundeten Werte vor
+der Begrenzung in `i16`. C prüft die Schranke beim Übersetzen und begrenzt
+im Anschluss alle 64 Werte blockweise auf −256 bis 255. Damit bleiben auch
+die Zwischenergebnisse von `inter_block` gleich. Im untersuchten Build
+verwendet LLVM dafür acht Paare `pmaxsw` und `pminsw`.
+
+Die Versuche liefen in einer separaten Kopie. Die Tabelle vergleicht
+jeweils zwölf Messpaare der kompletten GStreamer-Kette mit `6f14e3b`
+auf CPU 2. Die Änderungen beziehen sich jeweils auf die Basis. Sie sind
+nicht additiv. Die Zahlen sind die Mediane der jeweiligen Messserie.
+
+| Variante und Motiv | Bilder/s vorher → nachher | Durchsatz paarweise (MAD in Prozentpunkten) | µs CPU/Bild vorher → nachher | Spitzen-RSS in KiB vorher → nachher |
+| --- | ---: | ---: | ---: | ---: |
+| A · Big Buck Bunny | 1.231 → 1.353 | +9,82 % (0,26) | 812,26 → 739,16 | 41.648 → 41.612 |
+| A · Tears of Steel | 1.552 → 1.705 | +9,69 % (1,05) | 644,35 → 586,36 | 41.332 → 41.284 |
+| B · Big Buck Bunny | 1.211 → 1.373 | +13,37 % (0,43) | 825,58 → 727,97 | 41.588 → 41.704 |
+| B · Tears of Steel | 1.571 → 1.771 | +12,87 % (0,60) | 636,30 → 564,68 | 41.238 → 41.314 |
+| B · Ball | 6.107 → 6.387 | +4,49 % (0,45) | 163,74 → 156,56 | 41.142 → 41.098 |
+| B · SMPTE | 2.658 → 2.743 | +3,06 % (0,36) | 376,12 → 364,49 | 41.236 → 41.296 |
+| C · Big Buck Bunny | 1.234 → 1.388 | +12,62 % (0,47) | 810,31 → 720,51 | 41.608 → 41.594 |
+| C · Tears of Steel | 1.570 → 1.769 | +12,42 % (0,23) | 636,79 → 565,01 | 41.290 → 41.394 |
+| C · Ball | 5.717 → 5.935 | +4,35 % (0,85) | 174,82 → 168,47 | 41.148 → 41.104 |
+| C · SMPTE | 2.549 → 2.655 | +2,64 % (0,94) | 392,32 → 376,58 | 41.346 → 41.304 |
+
+Alle drei Prototypen lieferten für acht MPEG-1/2-Elementarströme dieselben
+3.810 I420-Bilder wie `6f14e3b`. In der GStreamer-Kette stimmten PTS und
+SHA-256 für alle 750 Bilder je gemessenem Motiv überein. Die mittlere
+Auslastung des Gesamtsystems betrug bei A und B zusammen 13,2 %, bei C
+13,3 %. Die Unterschiede zwischen B und C sind klein. C bewahrt den
+bisherigen Wertebereich und lässt sich mit den unveränderten Tests für
+die vorzeichenbehafteten Restwerte prüfen.
+
+Ein separater Vergleich von C mit der GStreamer-Referenz und einem
+libav-Decoder-Thread ergab bei Big Buck Bunny 1.389 gegenüber 1.885
+Bildern/s (−26,18 %, MAD 0,41 Prozentpunkte). Bei Tears of Steel
+waren es 1.782 gegenüber 2.342 Bildern/s (−23,90 %, MAD 0,33).
+Die Hybridkette mit unserem Demuxer und Parser vor libav erreichte
+1.894 bzw. 2.373 Bilder/s. Die drei Ketten lieferten dieselben PTS.
+Die Werte stammen aus je zwölf Durchläufen pro Kette und Film bei
+durchschnittlich 8,4 % Systemauslastung.
+
+Mit C entfielen in separaten Profilen über je 17 Durchläufe noch 1,4 %
+bzw. 1,3 % der Stichproben auf die Inter-Addition. Die größten verbleibenden
+Anteile hatten Bitzugriff und VLC (32,3 % bzw. 31,5 %) sowie die Sparse-IDCT
+einschließlich inverser Quantisierung (25,7 % bzw. 24,0 %). Die Prozentwerte
+beziehen sich auf die jeweils neue Gesamtlaufzeit. In Kurzversuchen mit
+den ersten 24 Bildern beider Filme brachten eine eigene Behandlung
+einzelner AC-Koeffizienten, vorgezogene Rundungsadditionen und ein
+separater Zweig für das Vorzeichen der Paritätskorrektur keinen
+konsistenten zusätzlichen Vorteil.
+
 #### Vergleich wiederholen
 
 Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
@@ -1160,7 +1270,8 @@ Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
 eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
 zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
 Die Messläufe gehen wie oben direkt an `fakesink`. Die Befehle vergleichen
-den aktuellen Arbeitsstand mit `004a229`. Für den Vergleich der
+Variante C mit `6f14e3b`. Für die Sparse-IDCT im Checkout von `6f14e3b`
+die Basis `base=004a229` wählen. Für den Vergleich der
 Bewegungskompensation im Checkout von `004a229` die Basis `base=14a87ee`
 wählen. Für den IDCT-Vergleich im Checkout von `14a87ee` die Basis
 `base=fcec5c0` und für die zweite Serie `--rounds 24` wählen.
@@ -1172,7 +1283,7 @@ und `cpu=6` setzen. Die früheren Messungen liefen mit `--rounds 12`.
 
 ```sh
 work=$(mktemp -d)
-base=004a229
+base=6f14e3b
 cpu=2
 mkdir "$work/base"
 git archive "$base" | tar -x -C "$work/base"

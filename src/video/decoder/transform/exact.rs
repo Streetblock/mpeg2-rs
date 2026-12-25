@@ -21,6 +21,23 @@ fn direct(block: &[i32; 64]) -> [i64; 64] {
 }
 
 #[test]
+fn residual_addition_clamps_only_the_selected_eight_rows() {
+    let initial: [u8; 512] = core::array::from_fn(|i| (i * 73 + i / 11) as u8);
+    let diff: [i16; 64] = core::array::from_fn(|i| [-256, 255, -1, 0, 1, -87, 109][i % 7]);
+    // Packed, offset, and alternating field rows with no trailing slack.
+    for (offset, pitch) in [(0, 8), (3, 17), (8, 32), (37, 64)] {
+        let mut actual = initial;
+        let mut expected = initial;
+        for (i, &delta) in diff.iter().enumerate() {
+            let at = offset + (i / 8) * pitch + i % 8;
+            expected[at] = (i32::from(initial[at]) + i32::from(delta)).clamp(0, 255) as u8;
+        }
+        super::super::add_block(&mut actual[offset..offset + 7 * pitch + 8], pitch, &diff);
+        assert_eq!(actual, expected, "offset={offset}, pitch={pitch}");
+    }
+}
+
+#[test]
 fn raw_samples_match_full_q23_product() {
     let check = |block| assert_eq!(idct_samples(&block, |v| v), direct(&block), "{block:?}");
     for k in 0..64 {

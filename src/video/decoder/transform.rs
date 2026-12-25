@@ -77,7 +77,12 @@ pub(super) fn inter_block<const MPEG1: bool>(
     scale: i32,
 ) -> [i16; 64] {
     if !MPEG1 && mask.count_ones() <= sparse::LIMIT {
-        sparse::samples::<false, _>(mask, block, matrix, scale, 0, |v| v.clamp(-256, 255) as i16)
+        // A saturated coefficient contributes at most 2048 / 4 per sample.
+        // Allow one more position for mismatch control. Narrowing is exact
+        // before we clamp all 64 signed differences in a separate pass.
+        const { assert!((sparse::LIMIT + 1) * 512 <= i16::MAX as u32) }
+        sparse::samples::<false, _>(mask, block, matrix, scale, 0, |v| v as i16)
+            .map(|v| v.clamp(-256, 255))
     } else {
         residual::<MPEG1>(block, matrix, scale)
     }

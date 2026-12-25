@@ -1132,15 +1132,21 @@ impl Surface<'_> {
                     &self.matrices.inter,
                     mode.scale,
                 );
-                for (line, residual) in diff.as_chunks::<8>().0.iter().enumerate() {
-                    let start = line * pitch;
-                    for (dst, &d) in plane[start..start + 8].iter_mut().zip(residual) {
-                        *dst = (i16::from(*dst) + d).clamp(0, 255) as u8;
-                    }
-                }
+                add_block(plane, pitch, &diff);
             }
         }
         Ok(())
+    }
+}
+
+// Keep this loop separate so LLVM can vectorize the eight pixels of a row.
+#[inline(never)]
+fn add_block(plane: &mut [u8], pitch: usize, diff: &[i16; 64]) {
+    for (line, residual) in diff.as_chunks::<8>().0.iter().enumerate() {
+        let start = line * pitch;
+        for (dst, &d) in plane[start..start + 8].iter_mut().zip(residual) {
+            *dst = (i16::from(*dst) + d).clamp(0, 255) as u8;
+        }
     }
 }
 
