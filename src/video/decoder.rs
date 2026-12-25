@@ -841,6 +841,48 @@ impl Surface<'_> {
         Ok(())
     }
 
+    // H.262 §7.6.6. A run with one stationary predictor copies the
+    // co-located rectangle. The caller has checked that it fits this row.
+    fn copy_skipped(
+        &mut self,
+        prediction: Prediction,
+        row: usize,
+        column: usize,
+        count: usize,
+    ) -> bool {
+        #[cfg(test)]
+        if self.oracle.is_some() {
+            return false;
+        }
+        if self.refresh.is_some() {
+            return false;
+        }
+        let Prediction::Frame {
+            vectors,
+            directions,
+        } = prediction
+        else {
+            return false;
+        };
+        let source = match directions {
+            [true, false] if vectors[0] == [0, 0] => 0,
+            [false, true] if vectors[1] == [0, 0] => 1,
+            _ => return false,
+        };
+        let Some(reference) = self.references[source] else {
+            return false;
+        };
+        for ((dst, src), n) in self.planes.iter_mut().zip(reference).zip([16, 8, 8]) {
+            let stride = self.columns * n;
+            for y in row * n..(row + 1) * n {
+                let start = y * stride + column * n;
+                let span = start..start + count * n;
+                dst[span.clone()].copy_from_slice(&src[span]);
+            }
+        }
+        true
+    }
+
     fn decode_slice<const MPEG1: bool>(
         &mut self,
         unit: AccessUnit,
@@ -965,6 +1007,15 @@ impl Surface<'_> {
                 }
                 let skip = convert(predictors.skipped(pic, prediction)?);
                 dc = initial_dc;
+                if !MPEG1
+                    && pic.picture_structure == 3
+                    && skipped > 1
+                    && self.copy_skipped(skip, row, column, skipped)
+                {
+                    self.next += skipped;
+                    column += skipped;
+                    continue;
+                }
                 for _ in 0..skipped {
                     if MPEG1 && column == self.columns {
                         row += 1;
@@ -1120,10 +1171,17 @@ impl<'a> Bits<'a> {
     }
     #[inline]
     fn peek(&self, n: u8) -> Result<u32, DecodeError> {
-        debug_assert!((1..=24).contains(&n));
         if self.remaining() < usize::from(n) {
             return Err(DecodeError::Truncated);
         }
+        Ok(self.peek_padded(n))
+    }
+
+    // Load once even for a short VLC at the end of the slice. Only table
+    // lookups may use padding. Consuming bits still checks the real length.
+    #[inline]
+    fn peek_padded(&self, n: u8) -> u32 {
+        debug_assert!((1..=24).contains(&n));
         let rest = &self.data[self.pos / 8..];
         let word = match rest.first_chunk::<4>() {
             Some(bytes) => u32::from_be_bytes(*bytes),
@@ -1133,7 +1191,7 @@ impl<'a> Bits<'a> {
                 u32::from_be_bytes(bytes)
             }
         };
-        Ok((word << (self.pos % 8)) >> (32 - n))
+        (word << (self.pos % 8)) >> (32 - n)
     }
     #[inline]
     fn skip(&mut self, n: u8) -> Result<(), DecodeError> {

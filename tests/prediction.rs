@@ -175,6 +175,33 @@ fn skips_and_residuals_preserve_missing_samples_until_they_are_replaced() {
 }
 
 #[test]
+fn stationary_p_run_copies_both_middle_blocks_only_after_refresh() {
+    let mut dec = Decoder::new().check_prediction_counts();
+    let edges = predicted(&["1 00011", FLAT, "010 00011", FLAT]);
+    let start = [sequence(64, 16), edges.clone()].concat();
+    for p in [&start, &edges] {
+        assert_eq!(dec.decode(p).unwrap_err(), DecodeError::MissingReference);
+        assert_eq!(dec.prediction_counts().unwrap().indeterminate, 2);
+    }
+    let middle = predicted(&[COPY, "1 00011", DC, "1 00011", DC, COPY]);
+    dec.decode(&middle).unwrap();
+    let frame = dec.decode(&edges).unwrap();
+    for (plane, n, first, second) in [
+        (frame.y, 16, 129, 130),
+        (frame.cb, 8, 130, 132),
+        (frame.cr, 8, 125, 122),
+    ] {
+        for row in plane.rows() {
+            for (block, value) in row.chunks_exact(n).zip([128, first, second, 128]) {
+                assert!(block.iter().all(|&x| x == value));
+            }
+        }
+    }
+    assert_eq!(dec.macroblock_bits().unwrap().coded, 2);
+    assert_eq!(dec.prediction_counts().unwrap().indeterminate, 0);
+}
+
+#[test]
 fn signed_half_pels_and_skipped_macroblocks_reset_motion() {
     let mut dec = Decoder::new();
     for (last, y, cb, cr) in [

@@ -670,6 +670,134 @@ trennt diese beiden Kosten noch nicht. Bei diesen Motiven erreicht die
 eigene Kette etwa 85- bis 202-fache Echtzeit. Die Messung umfasst
 weder eine Bildschirmausgabe noch Audiodecodierung.
 
+### CPU-Profil und Optimierungen nach M5o
+
+Wo verbringt die Rust-Kette ihre CPU-Zeit? Für `c85d21c` haben wir
+die obigen Transportströme auf CPU 6 mit **gperftools 2.18.1** bei
+997 Hz abgetastet. Nach einem Warmlauf liefen 40 Durchgänge mit Ball
+und 23 mit SMPTE. Die Stichproben sind jeweils dem innersten erkennbaren
+Aufruf im Plugin oder Kern zugeordnet, einschließlich der von dort
+aufgerufenen Kopierfunktionen. Inlining kann die Zuordnung verschieben.
+
+| Anteil an den CPU-Stichproben | Ball (6.163) | SMPTE (8.357) |
+| --- | ---: | ---: |
+| Bewegungsvektoren und Bewegungskompensation | 33,6 % | 15,2 % |
+| Bitzugriff, variable Codes und Koeffizienten | 18,1 % | 46,2 % |
+| Inverse Quantisierung und IDCT | 18,2 % | 18,5 % |
+| I420-Ausgabe einschließlich Kopien | 12,9 % | 6,2 % |
+| Übrige Bilddecodierung | 10,9 % | 5,3 % |
+| Bildgrenzen und Videoparser | 2,0 % | 4,1 % |
+| TS-Demuxer | 1,1 % | 1,2 % |
+| GStreamer und sonstige Laufzeit | 3,2 % | 3,4 % |
+
+Für mehrere übersprungene MPEG-2-Makroblöcke in Folge kopiert der
+Decoder den betroffenen Bereich nun zeilenweise aus dem Referenzbild.
+Das gilt nur für Frame-Prädiktion mit einem einzigen aktiven Nullvektor.
+Bei unvollständigen Referenzen, Feldprädiktion oder
+Mittelung bleibt es bei der einzelnen Vorhersage. Für die VLC-Tabellen
+liest der Decoder direkt die Breite des Index. Fehlende Bits am Slice-Ende
+zählen nur beim Nachschlagen als null. Zum Verbrauch müssen alle Bits
+des tatsächlichen Codes vorhanden sein.
+
+Auch nach den Änderungen entfällt beim Ball der größte Anteil auf
+Bewegungskompensation (29,1 % von 13.134 Stichproben). Bei SMPTE bleiben
+Bitlesen und Koeffizienten mit 44,1 % von 13.816 Stichproben vorn.
+Allein `vlc::ac` und `vlc::long_code` machen dort rund 24 % aus.
+Die Profile entstanden bei wechselnder Systemlast. Für den Zeitgewinn
+verwenden wir die separaten Messpaare.
+
+#### Vergleich mit M5o ohne Profiler
+
+Beide Builds liefen auf demselben Core i9-13900H unter Linux mit Rust
+1.100.1, GStreamer 1.28.2 und Release-Optimierungen mit Zeileninformationen.
+Pro Motiv liefen zwölf Paare auf CPU 6, abwechselnd zuerst der alte und
+der neue Build. Die Prüfsummen und PTS aller 1.500 I420-Bilder stimmten
+vor der Zeitmessung überein. Alle sechs zusätzlich direkt mit dem
+Decoder verglichenen Elementarströme lieferten bytegleiche Rohbilder.
+
+| Motiv | Bilder/s vorher → nachher | Durchsatz paarweise | CPU-µs/Bild vorher → nachher | CPU-Zeit paarweise | Spitzen-RSS in KiB vorher → nachher |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ball | 4.366 → 4.794 | +10,6 % (2,5) | 229,4 → 208,6 | −9,5 % (2,0) | 41.004 → 40.944 |
+| SMPTE | 2.058 → 2.268 | +10,1 % (1,6) | 486,0 → 441,1 | −9,2 % (1,4) | 41.148 → 41.148 |
+
+Absolute Werte sind Mediane pro Build. Prozentwerte sind Mediane der
+Änderungen innerhalb der Paare, in Klammern deren mediane absolute
+Abweichung in Prozentpunkten. Die Prozess-CPU-Zeit erfasst alle Threads
+zwischen `PLAYING` und `EOS`. Unter hoher Fremdlast sank die CPU-Zeit
+bei einer Wiederholung auf CPU 6 um 10,4 bzw. 11,0 % und auf CPU 14 um
+jeweils rund 11 %. Der Durchsatz streute unter Last deutlich stärker
+(MAD von 5,7 bis 21,4 Prozentpunkten).
+
+#### Vergleich mit libav
+
+Zwei getrennte Messreihen mit je zwölf Durchläufen verglichen die neue
+Kette mit `tsdemux ! mpegvideoparse ! avdec_mpeg2video` mit einem
+Decoder-Thread. Die erste ergab paarweise −8,1 % beim Ball und −11,4 %
+bei SMPTE. Beim Ball streute die Referenz stark (MAD 614 Bilder/s bei
+einem Median von 5.103). Bei ruhigerem System ergab die Wiederholung
+folgende Werte auf CPU 6.
+
+| Motiv | Rust, Bilder/s | Eigener Demuxer und Parser mit libav | GStreamer mit libav | Rust relativ zur Referenz, paarweise |
+| --- | ---: | ---: | ---: | ---: |
+| Ball | 5.412 | 5.757 | 5.604 | −3,9 % (2,1) |
+| SMPTE | 2.342 | 2.660 | 2.637 | −11,3 % (0,3) |
+
+Der eigene Demuxer und Parser erreichen mit libav bei beiden Motiven
+mindestens den Durchsatz der Referenz. Der nächste Ansatzpunkt für
+SMPTE ist die Decodierung der AC-Koeffizienten. Die beiden synthetischen
+Motive erlauben keine allgemeine Aussage über Spielfilme oder Live-TV.
+
+#### Vergleich wiederholen
+
+Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
+`gst-inspect-1.0` und `checksumsink` benötigt. Jeder Build erhält sein
+eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
+zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
+Die Messläufe gehen wie oben direkt an `fakesink`.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/base"
+git archive c85d21c | tar -x -C "$work/base"
+export CARGO_PROFILE_RELEASE_DEBUG=1
+cargo build --locked --release -p gst-plugin-mpeg2rs --manifest-path "$work/base/Cargo.toml" --target-dir "$work/base/target"
+cargo build --locked --release -p gst-plugin-mpeg2rs --target-dir target
+GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c 6 /usr/bin/python3 benchmarks/playback.py \
+  --compare "$work/base/target/release/libgstmpeg2rs.so" --rounds 12
+```
+
+Für ein separates CPU-Profil mit `libprofiler.so.0` kann man den
+Generator und die Pipeline aus demselben Skript verwenden. Die Profile
+bleiben mit dem zugehörigen Build im temporären Verzeichnis.
+
+```sh
+GST_PLUGIN_PATH_1_0="$work/base/target/release" CPUPROFILE_FREQUENCY=997 \
+  PYTHONPATH=benchmarks taskset -c 6 /usr/bin/python3 - "$work" <<'PY'
+import ctypes, os, sys
+from pathlib import Path
+import playback
+
+profiler = ctypes.CDLL("libprofiler.so.0")
+for name, rounds in [("ball", 40), ("smpte", 23)]:
+    folder = Path(sys.argv[1]) / name
+    folder.mkdir()
+    path = playback.generate(folder, name)
+    playback.play(path, "rust", True)
+    if not profiler.ProfilerStart(os.fsencode(folder / "cpu.prof")):
+        raise RuntimeError("ProfilerStart failed")
+    try:
+        for i in range(rounds):
+            playback.play(path, "rust", False)
+    finally:
+        profiler.ProfilerStop()
+PY
+```
+
+Die Profile lassen sich etwa mit `google-pprof` untersuchen. Für die
+Tabelle haben wir die Adressen mit `addr2line -f -C -i` einschließlich
+der eingebetteten Aufrufe aufgelöst und pro Stichprobe nur eine
+Funktionsgruppe gezählt.
+
 ### Live-Quelle, Rückstau und Wiederanlauf
 
 Der [Live-Test](../gstreamer/tests/reference.rs) speist denselben

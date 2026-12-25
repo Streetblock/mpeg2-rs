@@ -5,6 +5,7 @@ GST_PLUGIN_PATH_1_0="$PWD/target/release" taskset -c 6 /usr/bin/python3 benchmar
 """
 import argparse
 import itertools
+import os
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -103,20 +104,38 @@ def play(path, name, verify):
     if verify:
         sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, observe)
     try:
+        cpu_start = time.process_time_ns()
         start = time.perf_counter_ns()
         pipe.set_state(Gst.State.PLAYING)
         wait_eos(pipe)
         elapsed = time.perf_counter_ns() - start
+        cpu = time.process_time_ns() - cpu_start
         count = sink.get_property("stats").get_value("rendered")
         if count != FRAMES:
             raise ValueError(f"{name} rendered {count}/{FRAMES}")
-        return pts, count * 1e9 / elapsed
+        return pts, count * 1e9 / elapsed, cpu / count / 1000
     finally:
         pipe.set_state(Gst.State.NULL)
 
 
+def sample(path, name, env=None):
+    # A fresh worker isolates library loading and peak RSS. Only the time
+    # from PLAYING to EOS counts. No probes or per-frame callbacks here.
+    cmd = [sys.executable, __file__, "--worker", name, str(path)]
+    out = subprocess.check_output(cmd, env=env, timeout=45, text=True)
+    fps, rss, cpu = out.split()
+    return float(fps), int(rss), float(cpu)
+
+
+def paired_change(before, after):
+    delta = [100 * (b / a - 1) for a, b in zip(before, after)]
+    change = median(delta)
+    mad = median(abs(d - change) for d in delta)
+    return f"{change:+.2f}%, MAD {mad:.2f} pp"
+
+
 def measure(path, rounds):
-    reference, _ = play(path, "reference", True)
+    reference = play(path, "reference", True)[0]
     if len(reference) != FRAMES or any(t != reference[0] + i * PERIOD
                                        for i, t in enumerate(reference)):
         raise ValueError("reference differs from expected 25 Hz timeline")
@@ -124,46 +143,87 @@ def measure(path, rounds):
         if play(path, name, True)[0] != reference:
             raise ValueError(f"{name} PTS differ from reference")
 
-    # A fresh worker isolates library loading and peak RSS. Only the time
-    # from PLAYING to EOS counts. No probes or per-frame callbacks here.
     samples = {name: [] for name in PATHS}
     orders = itertools.cycle(itertools.permutations(PATHS))
     for _ in range(rounds):
         for name in next(orders):
-            cmd = [sys.executable, __file__, "--worker", name, str(path)]
-            out = subprocess.check_output(cmd, timeout=45, text=True)
-            fps, rss = out.split()
-            samples[name].append((float(fps), int(rss)))
+            samples[name].append(sample(path, name))
     for name, rows in samples.items():
-        rates, rss = zip(*rows)
+        rates, rss, cpu = zip(*rows)
         mid = median(rates)
         mad = median(abs(rate - mid) for rate in rates)
-        print(f"  {name:10} {mid:.1f} fps, MAD {mad:.1f} fps, peak RSS {median(rss):.0f} KiB")
+        print(f"  {name:10} {mid:.1f} fps, MAD {mad:.1f} fps, peak RSS {median(rss):.0f} KiB, "
+              f"CPU {median(cpu):.2f} us/frame")
     for name in ("reference", "hybrid"):
-        delta = [100 * (r[0] / other[0] - 1) for r, other in zip(samples["rust"], samples[name])]
-        print(f"  paired throughput rust vs {name}: {median(delta):+.2f}%", flush=True)
+        change = paired_change((r[0] for r in samples[name]), (r[0] for r in samples["rust"]))
+        print(f"  paired throughput rust vs {name}: {change}", flush=True)
+
+
+def compare(path, rounds, baseline, candidate):
+    # Each worker gets its own plugin search path. Never time the checksum pass.
+    environments = []
+    outputs = []
+    for label, plugin in zip(("baseline", "candidate"), (baseline, candidate)):
+        env = dict(os.environ, GST_PLUGIN_PATH_1_0=str(plugin.parent),
+                   GST_REGISTRY_1_0=str(path.parent / f"{label}.bin"))
+        details = subprocess.check_output(
+            ["gst-inspect-1.0", "rsmpeg2videodec"], env=env, text=True, timeout=30)
+        if not any(line.rstrip().endswith(f" {plugin}") for line in details.splitlines()):
+            raise RuntimeError(f"did not load {plugin}")
+        environments.append(env)
+        cmd = ["gst-launch-1.0", "-q", "filesrc", f"location={path}", "blocksize=16384",
+               "!", "tee", "pull-mode=never", "!", *PATHS["rust"].split(), "!", RAW,
+               "!", "checksumsink", "hash=sha256", "sync=false"]
+        rows = subprocess.check_output(cmd, env=env, timeout=60).splitlines()
+        if len(rows) != FRAMES:
+            raise ValueError(f"{label} returned {len(rows)} checksums")
+        outputs.append(rows)
+    if outputs[0] != outputs[1]:
+        raise ValueError("presentation timestamps or decoded pixels differ")
+
+    samples = [[], []]
+    for i in range(rounds):
+        for index in ((0, 1) if i % 2 == 0 else (1, 0)):
+            samples[index].append(sample(path, "rust", environments[index]))
+    print(f"  {FRAMES} matching PTS and SHA-256 checksums, {rounds} pairs")
+    for metric, before, after in zip(("fps", "peak RSS KiB", "CPU us/frame"),
+                                     zip(*samples[0]), zip(*samples[1])):
+        print(f"  {metric}: {median(before):.2f} -> {median(after):.2f}, "
+              f"paired {paired_change(before, after)}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", default=12, type=int, help="runs per variant (multiple of six)")
+    parser.add_argument("--compare", type=Path, metavar="BASELINE_SO",
+                        help="compare two builds of the Rust plugin on identical input")
     args = parser.parse_args()
     if args.rounds <= 0 or args.rounds % 6:
         parser.error("--rounds must be a positive multiple of six")
     decoder = Gst.ElementFactory.find("rsmpeg2videodec")
     if decoder is None:
         parser.error("build gst-plugin-mpeg2rs and point GST_PLUGIN_PATH_1_0 at its directory")
-    print(Gst.version_string(), decoder.get_plugin().get_filename())
+    candidate = Path(decoder.get_plugin().get_filename()).resolve()
+    print(Gst.version_string(), candidate)
+    if args.compare:
+        baseline = args.compare.resolve(strict=True)
+        print("Baseline", baseline)
+        if candidate.samefile(baseline):
+            parser.error("baseline and current plugin must be different files")
     for pattern in ("ball", "smpte"):
         with tempfile.TemporaryDirectory() as work:
-            measure(generate(Path(work), pattern), args.rounds)
+            path = generate(Path(work), pattern)
+            if args.compare:
+                compare(path, args.rounds, baseline, candidate)
+            else:
+                measure(path, args.rounds)
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--worker":
-        _, rate = play(sys.argv[3], sys.argv[2], False)
+        _, rate, cpu = play(sys.argv[3], sys.argv[2], False)
         peak = next(line for line in Path("/proc/self/status").read_text().splitlines()
                     if line.startswith("VmHWM:"))
-        print(rate, peak.split()[1])
+        print(rate, peak.split()[1], cpu)
     else:
         main()

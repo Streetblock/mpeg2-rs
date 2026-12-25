@@ -140,6 +140,31 @@ fn three() -> Vec<u8> {
 }
 
 #[test]
+fn stationary_skip_runs_match_individually_coded_macroblocks() {
+    let mut key = sequence(64, 32);
+    key.extend(picture(1, &["01000 0", &["1 1", FLAT].concat().repeat(4)]));
+    let second = &[0, 0, 1, 2];
+    key.extend(coded(second, &[&["1 1", DC].concat().repeat(4)]));
+    let mut decoder = Decoder::new().check_prediction_counts();
+    decoder.decode(&key).unwrap();
+    // Both rows and both references must be distinguishable.
+    let anchor = [coded(P, &[PLUS; 4]), coded(second, &[PLUS; 4])].concat();
+    decoder.decode(&anchor).unwrap();
+    let pixels = |f: mpeg2::video::Frame<'_>| [f.y.data(), f.cb.data(), f.cr.data()].concat();
+    for mode in [FORWARD, BACKWARD, BOTH] {
+        let rows = |fields: &[&str]| [coded(B, fields), coded(second, fields)].concat();
+        // Address increment three skips both middle blocks in each row.
+        let skipped = rows(&["1", mode, "010", mode]);
+        let actual = pixels(decoder.decode(&skipped).unwrap());
+        assert_eq!(decoder.macroblock_bits().unwrap().coded, 4);
+        let explicit = rows(&["1", mode, "1", mode, "1", mode, "1", mode]);
+        assert_eq!(actual, pixels(decoder.decode(&explicit).unwrap()));
+    }
+    let overrun = coded(B, &["1", FORWARD, "0011", FORWARD]);
+    assert_eq!(decoder.decode(&overrun).unwrap_err(), DecodeError::Coverage);
+}
+
+#[test]
 fn skipped_b_blocks_repeat_direction_and_nonzero_vectors() {
     let mut dec = Decoder::new();
     dec.decode(&three()).unwrap();

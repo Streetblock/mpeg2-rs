@@ -5,11 +5,10 @@ use super::{Bits, DecodeError};
 // zero fill is only used for indexing. skip/read still require the real bits.
 #[inline]
 fn look(bits: &Bits<'_>, width: u8) -> Result<u32, DecodeError> {
-    let n = bits.remaining().min(usize::from(width)) as u8;
-    if n == 0 {
+    if bits.pos / 8 >= bits.data.len() {
         return Err(DecodeError::Truncated);
     }
-    Ok(bits.peek(n)? << (width - n))
+    Ok(bits.peek_padded(width))
 }
 
 // Table B.1 groups increments in descending order within each code length.
@@ -443,6 +442,38 @@ pub(super) fn ac<const MPEG1: bool>(
 mod tests {
     use super::*;
     use DecodeError::{InvalidVlc, Truncated};
+
+    #[test]
+    fn lookahead_pads_only_the_table_index_at_every_bit_offset() {
+        let bytes = [0x9d, 0x42, 0xef, 0x08, 0x75];
+        for end in 0..=bytes.len() {
+            let data = &bytes[..end];
+            for pos in 0..=end * 8 {
+                for width in 1..=24 {
+                    let mut bits = Bits { data, pos };
+                    let mut expected = 0;
+                    for i in pos..pos + usize::from(width) {
+                        expected <<= 1;
+                        if let Some(byte) = data.get(i / 8) {
+                            expected |= u32::from((byte >> (7 - i % 8)) & 1);
+                        }
+                    }
+                    assert_eq!(
+                        look(&bits, width),
+                        (pos < end * 8).then_some(expected).ok_or(Truncated)
+                    );
+                    if usize::from(width) <= bits.remaining() {
+                        assert_eq!(bits.read(width), Ok(expected));
+                        assert_eq!(bits.pos, pos + usize::from(width));
+                    } else {
+                        assert_eq!(bits.read(width), Err(Truncated));
+                        assert_eq!(bits.skip(width), Err(Truncated));
+                        assert_eq!(bits.pos, pos);
+                    }
+                }
+            }
+        }
+    }
 
     // Align the end of the last code with the end of input. Any attempts
     // to consume the lookahead padding must fail here.
