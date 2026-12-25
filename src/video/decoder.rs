@@ -1171,7 +1171,7 @@ impl<'a> Bits<'a> {
     }
     #[inline]
     fn peek(&self, n: u8) -> Result<u32, DecodeError> {
-        if self.remaining() < usize::from(n) {
+        if self.pos + usize::from(n) > self.data.len() * 8 {
             return Err(DecodeError::Truncated);
         }
         Ok(self.peek_padded(n))
@@ -1182,23 +1182,29 @@ impl<'a> Bits<'a> {
     #[inline]
     fn peek_padded(&self, n: u8) -> u32 {
         debug_assert!((1..=24).contains(&n));
-        let rest = &self.data[self.pos / 8..];
-        let word = match rest.first_chunk::<4>() {
-            Some(bytes) => u32::from_be_bytes(*bytes),
-            None => {
-                let mut bytes = [0; 4];
-                bytes[..rest.len()].copy_from_slice(rest);
-                u32::from_be_bytes(bytes)
-            }
+        // Check the whole range once and keep the short tail off the hot path.
+        let start = self.pos / 8;
+        let word = match self.data.get(start..start + 4) {
+            Some(&[a, b, c, d]) => u32::from_be_bytes([a, b, c, d]),
+            _ => Self::tail(&self.data[start..]),
         };
         (word << (self.pos % 8)) >> (32 - n)
     }
+
+    #[cold]
+    fn tail(rest: &[u8]) -> u32 {
+        let mut bytes = [0; 4];
+        bytes[..rest.len()].copy_from_slice(rest);
+        u32::from_be_bytes(bytes)
+    }
+
     #[inline]
     fn skip(&mut self, n: u8) -> Result<(), DecodeError> {
-        if self.remaining() < usize::from(n) {
+        let end = self.pos + usize::from(n);
+        if end > self.data.len() * 8 {
             return Err(DecodeError::Truncated);
         }
-        self.pos += usize::from(n);
+        self.pos = end;
         Ok(())
     }
     #[inline]

@@ -510,6 +510,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mixed_reads_match_individual_bits_across_window_boundaries() {
+        let data: [u8; 41] = core::array::from_fn(|i| (i * 73 + 29) as u8);
+        for start in 0..8 {
+            let mut bits = Bits {
+                data: &data,
+                pos: start,
+            };
+            let mut pos = start;
+            let widths = [1, 17, 7, 24, 11, 2, 8, 19];
+            let limit = data.len() * 8;
+            for (step, width) in widths.into_iter().cycle().enumerate() {
+                // Use individual input bits as the oracle, including short tails.
+                for n in [width, 24, 1, width] {
+                    let end = pos + usize::from(n);
+                    let mut value = 0u32;
+                    for i in pos..end {
+                        value <<= 1;
+                        if i < limit {
+                            value |= u32::from(data[i / 8] >> (7 - i % 8) & 1);
+                        }
+                    }
+                    assert_eq!(bits.peek_padded(n), value);
+                    if end <= limit {
+                        assert_eq!(bits.peek(n), Ok(value));
+                    } else {
+                        assert_eq!(bits.peek(n), Err(Truncated));
+                        assert_eq!(bits.read(n), Err(Truncated));
+                        assert_eq!(bits.skip(n), Err(Truncated));
+                    }
+                    assert_eq!(bits.pos, pos);
+                    assert_eq!(bits.remaining(), limit - pos);
+                }
+                if pos == limit {
+                    break;
+                }
+                let n = usize::from(width).min(limit - pos) as u8;
+                if step % 3 == 0 {
+                    bits.skip(n).unwrap();
+                } else {
+                    let value = bits.peek(n).unwrap();
+                    assert_eq!(bits.read(n), Ok(value));
+                }
+                pos += usize::from(n);
+            }
+        }
+    }
+
     // Align the end of the last code with the end of input. Any attempts
     // to consume the lookahead padding must fail here.
     fn exact<T>(

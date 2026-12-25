@@ -796,6 +796,89 @@ erzeugte MPEG-1/2-Elementarströme lieferten bytegleiche Rohbilder.
 Für beide TS-Motive stimmten alle 1.500 PTS und Bildprüfsummen mit
 `ed88749` überein.
 
+#### Bitvorschau im Videodecoder
+
+Der Vergleich mit `cf7f183` betrifft den Bitleser für Slice-Daten.
+Er prüft die vier Bytes der 32-Bit-Vorschau zusammen. Für die letzten
+null bis drei Bytes gibt es einen separaten Pfad mit Nullauffüllung.
+`peek` und `skip` vergleichen die angeforderte Endposition direkt mit
+der tatsächlichen Bitlänge. Die Obergrenze von 16 MiB pro Bild lässt
+auch auf 32-Bit-Zielen Spielraum für die Addition. Die eigenständige
+Headeranalyse in `video::syntax` bleibt unverändert.
+
+Ein Versuch mit einem 64-Bit-Fenster pro Slice konnte laut separater
+Zählung beim Ball 90,1 % und bei SMPTE 85,1 % der Vorschauen aus dem
+Fenster bedienen. Trotzdem kostete er auf CPU 14 beim Zeilensprung-Test
+paarweise 4,8 % mehr CPU-Zeit (MAD 2,9 Prozentpunkte). Beim Rauschmuster
+auf CPU 2 sparte er 6,6 % (MAD 1,6). Der 32-Bit-Leser benötigt keinen
+zusätzlichen Zustand und schnitt über die untersuchten Motive und
+Kerne gleichmäßiger ab.
+
+Für den isolierten Test liefen beide Decoder im selben Prozess auf
+einem Kern des i9-13900H. Zwei unabhängige `DisplayDecoder` erhielten
+die vorab getrennten Bilder viermal pro Eingabe in Codierreihenfolge.
+Nach jeweils sechs Bildern wechselte die Reihenfolge der beiden Builds,
+auch der Start pro Durchlauf wechselte. Gemessen wurde die CPU-Zeit des
+Threads für die Aufrufe von `push` mit `CLOCK_THREAD_CPUTIME_ID`.
+Die Tabelle zeigt den Median der paarweisen Änderung und in Klammern
+die MAD in Prozentpunkten. Negative Werte bedeuten weniger CPU-Zeit.
+Diese lokalen Messungen liefen unter hoher Fremdlast.
+
+| Motiv | Messpaare | CPU 2 (P-Kern) | CPU 14 (E-Kern) |
+| --- | ---: | ---: | ---: |
+| Ball, SD | 500 | −0,79 % (19,49) | — |
+| SMPTE, SD | 500 | −1,65 % (3,41) | −0,87 % (4,15) |
+| I/P/B | 200 | −1,20 % (5,79) | −0,24 % (3,95) |
+| Zeilensprung | 200 | −1,49 % (2,94) | −1,72 % (4,30) |
+| Rauschen | 100 | −0,70 % (3,89) | — |
+| Ball, MPEG-1 | 40 | +0,03 % (13,84) | — |
+
+Die Unterschiede liegen innerhalb der Streuung. Bei geringerer Last
+hatte ein erster Vergleich des 32-Bit-Lesers mit je sechs vollständigen
+Durchläufen auf CPU 2 beim Ball 1,2 %, bei SMPTE 1,8 % und beim Rauschen
+2,5 % mehr Bilder/s ergeben. Das betrifft nur den Decoderkern.
+
+Für den vollständigen GStreamer-Pfad ergaben zwölf Messpaare auf CPU 2
+unter hoher Fremdlast die folgenden Werte. Die prozentualen Änderungen
+beziehen sich auf die Paare, die Speicherwerte sind Mediane pro Build.
+
+| Motiv | Durchsatz | CPU-Zeit pro Bild | Spitzen-RSS in KiB vorher → nachher |
+| --- | ---: | ---: | ---: |
+| Ball | +0,63 % (10,24) | −3,04 % (6,80) | 41.124 → 41.140 |
+| SMPTE | −30,94 % (23,02) | +2,07 % (5,74) | 41.116 → 41.100 |
+
+Zur Kontrolle blieb je Build ein Prozess über zwölf weitere Paare
+hinweg aktiv. Die Prozesse durften auf den logischen CPUs 0 bis 11
+laufen und bauten die Pipeline für jeden Durchgang neu auf. Bei SMPTE
+wechselte die Durchsatzänderung auf +22,26 % (MAD 21,70), die CPU-Zeit
+pro Bild auf −1,94 % (MAD 2,76). Das Verhältnis von Prozess-CPU-Zeit
+zu verstrichener Zeit lag im Median bei 69,4 % für die Basis und 82,7 %
+für den neuen Build. Beim Ball lag die Durchsatzänderung bei −0,44 %
+(MAD 18,83). Bei dieser Streuung bleibt der Effekt auf den Durchsatz
+der gesamten Pipeline offen.
+
+Bei der Wiederholung auf CPU 2 mit je zwölf Messpaaren lag die
+CPU-Auslastung des Gesamtsystems einschließlich der Messung im Mittel
+bei 9,0 %, die des zweiten Hardware-Threads desselben Kerns bei 0,16 %.
+Das Ein-Minuten-Lastmittel erreichte höchstens 1,44. Die Tabelle zeigt
+die Mediane pro Build und die paarweisen Änderungen mit MAD in
+Prozentpunkten. Bei beiden Motiven überstieg der Durchsatzgewinn die
+Streuung der Messpaare. Der Speicherbedarf blieb nahezu gleich.
+
+| Motiv | Bilder/s vorher → nachher | Durchsatz | µs CPU/Bild vorher → nachher | CPU-Zeit pro Bild | Spitzen-RSS in KiB vorher → nachher |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ball | 5.534 → 5.622 | +1,60 % (0,20) | 180,62 → 177,85 | −1,56 % (0,23) | 41.124 → 41.096 |
+| SMPTE | 2.540 → 2.585 | +2,04 % (0,42) | 393,61 → 386,75 | −2,01 % (0,39) | 41.106 → 41.116 |
+
+Der Test `mixed_reads_match_individual_bits_across_window_boundaries`
+vergleicht Vorschau, Lesen und Überspringen mit einer bitweisen Referenz.
+Ein weiterer Test verschiebt den ersten Makroblock durch zusätzliche
+Slice-Informationen an alle acht möglichen Bitpositionen und kontrolliert
+die drei Bildebenen sowie die Makroblocklängen. Alle sechs generierten
+Elementarströme lieferten gegenüber `cf7f183` bytegleiche Rohbilder.
+Bei den 1.500 Bildern der beiden TS-Motive stimmten PTS und SHA-256
+jeweils überein.
+
 #### Vergleich wiederholen
 
 Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
@@ -803,12 +886,14 @@ Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
 eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
 zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
 Die Messläufe gehen wie oben direkt an `fakesink`. Die Befehle vergleichen
-den aktuellen Arbeitsstand mit `ed88749`. Für den ersten Vergleich mit
-M5o im Checkout von `ed88749` die Werte `base=c85d21c` und `cpu=6` setzen.
+den aktuellen Arbeitsstand mit `cf7f183`. Für den AC-Vergleich im
+Checkout von `cf7f183` die Basis `base=ed88749` wählen. Für den ersten
+Vergleich mit M5o im Checkout von `ed88749` die Werte `base=c85d21c`
+und `cpu=6` setzen.
 
 ```sh
 work=$(mktemp -d)
-base=ed88749
+base=cf7f183
 cpu=2
 mkdir "$work/base"
 git archive "$base" | tar -x -C "$work/base"

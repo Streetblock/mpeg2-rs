@@ -43,6 +43,31 @@ fn oversized_picture_reports_the_parser_limit_and_resets_the_decoder() {
 }
 
 #[test]
+fn slice_header_alignment_preserves_pixels_and_macroblock_lengths() {
+    // H.262 §6.2.4. Each extra_information_slice entry advances nine bits.
+    let mut decoder = Decoder::new().check_prediction_counts();
+    for extra in 0..8 {
+        let header = format!("00010 1 1 0 000000 {}0", "1 10101010 ".repeat(extra));
+        let mut data = sequence(64, 16);
+        data.extend(picture(1, &[&header, &["1 1", DC].concat().repeat(4)]));
+        let frame = decoder.decode(&data).unwrap();
+        for (plane, n, levels) in [
+            (frame.y, 16, [129, 130, 131, 132]),
+            (frame.cb, 8, [130, 132, 134, 136]),
+            (frame.cr, 8, [125, 122, 119, 116]),
+        ] {
+            for row in plane.rows() {
+                for (block, level) in row.chunks_exact(n).zip(levels) {
+                    assert!(block.iter().all(|&x| x == level));
+                }
+            }
+        }
+        let lengths = decoder.macroblock_bits().unwrap();
+        assert_eq!((lengths.coded, lengths.maximum), (4, 34));
+    }
+}
+
+#[test]
 fn macroblock_exceptions_are_per_row_across_slice_boundaries() {
     // Six DC codes, 6 × 32 escape-coded AC levels and six EOBs = 4636 bits.
     let mut long = String::new();
