@@ -1,6 +1,6 @@
 # Roadmap für mpeg2-rs
 
-**Stand 24. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
+**Stand 25. Dezember 2026.** Der eigene Demuxer trennt in GStreamer die
 Video- und Audiospuren einer Aufnahme. Unser Videoparser liefert die
 codierten Bilder an den Decoder. Der Rust-Decoder rekonstruiert I-, P- und
 B-Bilder als Vollbilder oder Halbbildpaare und unterstützt MPEG-1 einschließlich
@@ -17,9 +17,10 @@ optionalen Wiedergabemodus von M5f läuft auch LEP 11 durch.
 Die [Abnahme des Decoders](benchmarks/CONFORMANCE.md#abnahme-des-decoders)
 und die [Bewertung der Eingabeströme](benchmarks/CONFORMANCE.md#abnahme-der-eingabeströme)
 haben getrennte Prüfkriterien. Der formale Nachweis bleibt offen.
-**M5n** prüft jetzt die vollständige SD-Wiedergabe unter Last und bei
-Störungen. **M5o** bereitet die öffentliche CI und die nächste Crate-Version
-vor. Anschließend beginnt der Encoder mit I-Bildern.
+**M5n** hat die lokalen Stabilitätsprüfungen einschließlich zweier
+zweistündiger Echtzeitläufe bestanden. Als Nächstes bereitet **M5o**
+die öffentliche CI und die nächste Crate-Version vor. Anschließend beginnt
+der Encoder mit I-Bildern.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
 (MP@ML) über MPEG-2 Transport Stream**. Es umfasst progressives und
@@ -38,7 +39,7 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M3.1 · umgesetzt | TS-Paketfolgen gemeinsam verarbeiten und den Durchsatz des Demuxers messen | M3 |
 | M4 · umgesetzt | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
 | M5a–m · formale Abnahme offen | SD-Video decodieren und in GStreamer anzeigen | M4 |
-| M5n · in Arbeit | Live-Wiedergabe, Dauerbetrieb und Wiederanlauf prüfen | M3–M5m |
+| M5n · lokal bestanden | Live-Wiedergabe, Dauerbetrieb und Wiederanlauf prüfen | M3–M5m |
 | M5o | Öffentliche CI, API-Prüfung und Vorbereitung von `mpeg2 0.2.0` | M5n |
 | M6a–d · vorbereitet | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
 | M7 | Video- und Audiospuren in TS verpacken | M2 und M3, unabhängig vom eigenen Encoder testbar |
@@ -218,7 +219,7 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5k · umgesetzt | Decoder und Eingaben unabhängig bewerten | Standardmodus, Wiedergabeoption, Bildvergleich, Makroblocklängen und Eingabebefunde getrennt protokollieren |
 | 5l · lokaler Vergleich umgesetzt | Statische Rechengenauigkeit bei identischen Referenzbildern | Zweiter Rechenweg für Prädiktion, inverse Quantisierung und IDCT. Unabhängige vollständige Referenz und Normabgleich bleiben offen. |
 | 5m · lokale Prüfung umgesetzt | Dynamische Ausgabe bei kontrollierter Zufuhr, Bildzeiten und Feldfolge | Testuhr, synchronisierte GStreamer-Senke und Zeitprüfung der 43 lokalen Ströme. Normative Messbedingungen und Toleranzen bleiben offen. |
-| 5n · in Arbeit | Stabilität der vollständigen Wiedergabekette | Live-Test, beschleunigter Dauerlauf, Rückstau, Paketverlust und Neustart |
+| 5n · lokal bestanden | Stabilität der vollständigen Wiedergabekette | Live-Test, Zeitversatz mit decodiertem MP2-Ton, Dauerbetrieb, Rückstau, Paketverlust und Neustart |
 | 5o · geplant | Automatisierte Tests und API-Prüfung | Vorbereitung von `mpeg2 0.2.0` |
 
 **M5a · I-Bilder**
@@ -437,10 +438,12 @@ trennen Durchsatz, Medienzeit und tatsächlich verstrichene Zeit.
   durchlaufen. Alle Zeitstempel gegen zwei unabhängige Sollfolgen prüfen.
   Nach dem Warmlauf darf der gemessene Prozessspeicher um höchstens
   16 MiB steigen. Das ist eine lokale Prüfschwelle.
-- [ ] Zusätzlich mehrere Stunden mit der Systemuhr abspielen. Den
-  Zeitversatz mit einer echten, zur Nutzung freigegebenen Audiospur
-  über einen externen Audiodecoder prüfen. Marker auf der Audio-PID
-  decken bisher nur den Transport und die gemeinsame Zeitachse ab.
+- [x] Zwei Stunden mit Systemuhr und Markern sowie zwei Stunden mit
+  einer lokal installierten Sprachaufnahme und externem MP2-Decoder
+  prüfen. Im [Audiolauf](benchmarks/README.md#zeitversatz-mit-decodierter-audiospur)
+  hielten alle 60.000 Übergabepaare die lokale Grenze von 40 ms ein.
+  Die Differenz der mittleren Abweichung zwischen erster und letzter
+  Minute betrug −0,552 µs. Der Nachweis endet an den GStreamer-Senken.
 
 ### M5o · CI und Vorbereitung von mpeg2 0.2.0
 

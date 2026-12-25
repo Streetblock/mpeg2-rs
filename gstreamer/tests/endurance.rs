@@ -4,11 +4,15 @@ use gst::{Buffer, ClockTime, MessageType, prelude::*};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
+#[path = "endurance/audio.rs"]
+mod audio;
 #[allow(dead_code)]
 #[path = "../../tests/pictures/mod.rs"]
 mod pictures;
 #[path = "endurance/source.rs"]
 mod source;
+#[path = "endurance/sync.rs"]
+mod sync;
 #[path = "support/transport.rs"]
 mod transport;
 
@@ -20,6 +24,7 @@ enum Track {
 
 #[derive(Default)]
 struct Report {
+    reference: Option<audio::Reference>,
     count: u64,
     first_error: Option<String>,
     stalled: bool,
@@ -52,7 +57,13 @@ impl Report {
                     && bytes[720 * 576] == 130
                     && bytes[bytes.len() - 1] == 125
             }
-            Track::Audio => bytes.as_slice() == n.to_be_bytes(),
+            Track::Audio => match &self.reference {
+                Some(reference) => {
+                    buf.duration() == Some(ClockTime::from_mseconds(24))
+                        && reference.matches(n, bytes.as_slice())
+                }
+                None => bytes.as_slice() == n.to_be_bytes(),
+            },
         });
         if !valid {
             self.first_error
@@ -82,7 +93,13 @@ fn resident_kib() -> Option<u64> {
     })
 }
 
-fn observe(pipeline: &gst::Pipeline, track: Track, stall: bool, sync: bool) -> Arc<Mutex<Report>> {
+fn observe(
+    pipeline: &gst::Pipeline,
+    track: Track,
+    stall: bool,
+    pairs: Option<Arc<Mutex<sync::Pairs>>>,
+    reference: Option<audio::Reference>,
+) -> Arc<Mutex<Report>> {
     let name = match track {
         Track::Video => "video",
         Track::Audio => "audio",
@@ -92,19 +109,26 @@ fn observe(pipeline: &gst::Pipeline, track: Track, stall: bool, sync: bool) -> A
         .by_name(&format!("{name}_queue"))
         .unwrap()
         .downgrade();
-    let report = Arc::new(Mutex::new(Report::default()));
+    let report = Arc::new(Mutex::new(Report {
+        reference,
+        ..Report::default()
+    }));
     let output = report.clone();
     sink.connect("handoff", false, move |values| {
         let buf = values[1].get::<Buffer>().ok()?;
-        let mut r = output.lock().ok()?;
-        if sync {
+        let mut r = if let Some(pairs) = &pairs {
             let time = values[0]
                 .get::<gst::Element>()
                 .ok()?
                 .current_running_time()?;
+            let mut r = output.lock().ok()?;
+            pairs.lock().ok()?.record(track, r.count, time.nseconds());
             let delta = time.nseconds().abs_diff(buf.pts()?.nseconds());
             r.max_handoff_error_ns = r.max_handoff_error_ns.max(delta);
-        }
+            r
+        } else {
+            output.lock().ok()?
+        };
         r.observe(track, &buf);
         if stall && r.count == 1 {
             // Hold the consumer until its bounded queue fills. The other
@@ -125,29 +149,52 @@ fn observe(pipeline: &gst::Pipeline, track: Track, stall: bool, sync: bool) -> A
     report
 }
 
-fn play(cycles: u64, stall: Option<Track>, sync: bool) {
+fn play(cycles: u64, stall: Option<Track>, sync: bool, clip: Option<Vec<u8>>) {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         gst::init().unwrap();
         gstmpeg2rs::plugin_register_static().unwrap();
     });
+    let reference = clip.as_deref().map(audio::Reference::new);
+    let audio_path = if reference.is_some() {
+        format!("{} !", audio::DECODER)
+    } else {
+        String::new()
+    };
     let description = format!(
         "appsrc name=input format=bytes max-buffers=2 !
          video/mpegts,systemstream=true,packetsize=188 ! rsmpeg2tsdemux name=d
          d.video_0041 ! queue name=video_queue max-size-buffers=6 !
            rsmpeg2videoparse ! rsmpeg2videodec !
            fakesink name=video sync={sync} async=false signal-handoffs=true enable-last-sample=false
-         d.audio_0042 ! queue name=audio_queue max-size-buffers=10 !
+         d.audio_0042 ! queue name=audio_queue max-size-buffers=10 ! {audio_path}
            fakesink name=audio sync={sync} async=false signal-handoffs=true enable-last-sample=false"
     );
     let pipeline = gst::parse::launch(&description)
         .unwrap()
         .downcast::<gst::Pipeline>()
         .unwrap();
-    let video = observe(&pipeline, Track::Video, stall == Some(Track::Video), sync);
-    let audio = observe(&pipeline, Track::Audio, stall == Some(Track::Audio), sync);
+    let pairs = sync.then(|| Arc::new(Mutex::new(sync::Pairs::new(cycles))));
+    pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+    let video = observe(
+        &pipeline,
+        Track::Video,
+        stall == Some(Track::Video),
+        pairs.clone(),
+        None,
+    );
+    let audio = observe(
+        &pipeline,
+        Track::Audio,
+        stall == Some(Track::Audio),
+        pairs.clone(),
+        reference,
+    );
     let input = pipeline.by_name("input").unwrap();
-    let mut stream = source::Stream::new();
+    let check_pes = clip
+        .as_deref()
+        .map(|bytes| audio::check_pes(&pipeline, bytes));
+    let mut stream = source::Stream::new(clip);
     let source = Mutex::new((0..cycles).map(move |_| stream.next()));
     input.connect("need-data", false, move |values| {
         let src = values[0].get::<gst::Element>().ok()?;
@@ -167,6 +214,7 @@ fn play(cycles: u64, stall: Option<Track>, sync: bool) {
     let start = Instant::now();
     pipeline.set_state(gst::State::Playing).unwrap();
     let mut progress = (0, 0);
+    let mut next_report = 15_000;
     let result = loop {
         if let Some(msg) = bus.timed_pop_filtered(
             ClockTime::from_seconds(10),
@@ -178,6 +226,16 @@ fn play(cycles: u64, stall: Option<Track>, sync: bool) {
             break Ok(());
         }
         let pos = (video.lock().unwrap().count, audio.lock().unwrap().count);
+        if pos.0 >= next_report {
+            println!(
+                "progress_s={} frames={} audio={} rss_kib={:?}",
+                start.elapsed().as_secs(),
+                pos.0,
+                pos.1,
+                resident_kib()
+            );
+            next_report += 15_000;
+        }
         if pos == progress {
             break Err(format!("stalled at {pos:?}"));
         }
@@ -185,6 +243,9 @@ fn play(cycles: u64, stall: Option<Track>, sync: bool) {
     };
     pipeline.set_state(gst::State::Null).unwrap();
     result.unwrap();
+    if let Some(check) = check_pes {
+        check(cycles * 5);
+    }
     if sync {
         assert!(
             start.elapsed() >= Duration::from_millis(cycles * 120),
@@ -194,11 +255,12 @@ fn play(cycles: u64, stall: Option<Track>, sync: bool) {
     let v = video.lock().unwrap();
     let a = audio.lock().unwrap();
     println!(
-        "media_ms={} elapsed_ms={} sync={sync} frames={} markers={} rss_kib_start_last_peak={:?}",
+        "media_ms={} elapsed_ms={} sync={sync} frames={} audio_blocks={} decoded={} rss_kib_start_last_peak={:?}",
         cycles * 120,
         start.elapsed().as_millis(),
         v.count,
         a.count,
+        a.reference.is_some(),
         v.rss
     );
     for (track, r, count) in [
@@ -217,6 +279,9 @@ fn play(cycles: u64, stall: Option<Track>, sync: bool) {
     }
     if let Some((base, _, peak)) = v.rss {
         assert!(peak <= base + 16 * 1024, "RSS grew by more than 16 MiB");
+    }
+    if let Some(pairs) = pairs {
+        pairs.lock().unwrap().check();
     }
 }
 
@@ -244,7 +309,7 @@ fn marker_check_detects_drift_and_out_of_order_payloads() {
 #[test]
 fn both_tracks_survive_backpressure_and_timestamp_wrap() {
     for slow in [Track::Video, Track::Audio] {
-        play(25, Some(slow), false);
+        play(25, Some(slow), false, None);
     }
 }
 
@@ -260,5 +325,7 @@ fn sustained_sd_playback() {
         Ok("1") => true,
         _ => panic!("MPEG2_PLAYBACK_SYNC must be 0 or 1"),
     };
-    play(seconds / 3 * 25, None, sync);
+    let clip =
+        std::env::var_os("MPEG2_PLAYBACK_MP2").map(|path| audio::read(std::path::Path::new(&path)));
+    play(seconds / 3 * 25, None, sync, clip);
 }

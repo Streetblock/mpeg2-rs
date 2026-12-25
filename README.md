@@ -413,8 +413,11 @@ The standard plugin tests use `appsrc`, `queue` and `fakesink` to check
 backpressure on both tracks and 33-bit timestamp wrap. Other tests inject
 transport loss or damaged slices and verify recovery through the full Rust
 playback path. The [extended playback tests](benchmarks/README.md#sd-wiedergabe-unter-last)
-cover a live source, sustained SD playback, timing on the audio PID with
-numbered markers, and comparisons with GStreamer and libav.
+cover a live source, sustained SD playback and comparisons with GStreamer
+and libav. By default the audio PID carries numbered markers. The optional
+[A/V test](benchmarks/README.md#zeitversatz-mit-decodierter-audiospur)
+checks a local MP2 clip before and after decoding and measures paired
+audio and video handoffs against the system clock. No audio files are bundled.
 
 ## Architecture
 

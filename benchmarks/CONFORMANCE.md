@@ -1,6 +1,6 @@
 # MPEG-2 Video im Main Profile @ Main Level
 
-**Stand 24. Dezember 2026, M5m. Die formale Konformität ist für den Decoder
+**Stand 25. Dezember 2026, M5n. Die formale Konformität ist für den Decoder
 und für die einzelnen Eingabeströme getrennt zu beurteilen.**
 [H.262, Abschnitte 8.1 und 8.6, Tabelle 8-15](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=132)
 fordert auch MP@LL, SP@ML und MPEG-1-Kompatibilität. Unter M5d
@@ -724,8 +724,10 @@ hing das Ergebnis vom Zeitintervall am Anfang ab.
   Alle sichtbaren Samples stimmten im zusätzlichen libav-Lauf exakt überein.
 - Die [Headerprüfung](examples/mpml/headers.rs) prüft ausgewählte Grenzen
   der Signalisierung. Der [Dauerlauf mit eigenen Daten](README.md#dauerlauf-und-zeitachsen)
-  deckt drei Stunden beschleunigte Medienzeit und zwei Minuten mit
-  synchronisierten Senken ab.
+  deckt drei Stunden beschleunigte Medienzeit ab. Hinzu kommen zwei
+  zweistündige Echtzeitläufe mit Markern und mit [extern decodiertem
+  MP2-Ton](README.md#zeitversatz-mit-decodierter-audiospur). Die lokalen
+  Stabilitätsgrenzen ersetzen keine Prüfvorgaben nach §6.4.5.
   Rohe Elementarströme liefern keine Transportzeitstempel. Dafür gibt es
   separate [GStreamer-Tests](../gstreamer/tests/reference.rs).
 

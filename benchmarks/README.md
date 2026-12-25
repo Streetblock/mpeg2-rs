@@ -1,6 +1,6 @@
 # MPEG-TS und MPEG-2 Video im Vergleich
 
-Stand 24. Dezember 2026. **M3.1** verarbeitet auf diesem Rechner in der
+Stand 25. Dezember 2026. **M3.1** verarbeitet auf diesem Rechner in der
 Dateipipeline mit 16 KiB großen Push-Puffern 31 bis 55 % mehr Daten pro
 Sekunde als M3 (`74ae898`). Der Vorsprung gegenüber `tsdemux` beträgt bei
 dieser Einstellung 5 bis 9 %. Die Ergebnisse hängen von der Puffergröße ab.
@@ -716,8 +716,81 @@ PTS. Die größte absolute Differenz zwischen der laufenden Pipeline-Uhr bei
 der Übergabe und dem PTS betrug für Video 8,077 ms und für die Marker
 7,813 ms. Das sind zwei getrennte Maxima, aus denen sich der zeitliche
 Abstand zwischen Ton und Bild bei der Wiedergabe nicht ableiten lässt.
-Die Marker prüfen die Synchronität auf Transportebene. Die Wiedergabe
-einer decodierten Audiospur über mehrere Stunden bleibt offen.
+Die Marker prüfen die Synchronität auf Transportebene.
+
+### Zeitversatz mit decodierter Audiospur
+
+Für den Audiolauf dient die lokal installierte Sprachaufnahme
+`Front_Center.wav` aus `alsa-utils` 1.2.15.2-1ubuntu1 als Quelle. Der
+Test verwendet eine MP2-Fassung mit 60 Blöcken und wiederholt diese
+1,44 Sekunden lange Aufnahme. Aufnahme, komprimierte Daten und PCM
+bleiben außerhalb des Repositories. Die Ausgabe geht an zwei
+synchronisierte GStreamer-Senken. Weder Lautsprecher noch Bildschirm
+werden dabei angesteuert.
+
+Der [Teststrom](../gstreamer/tests/endurance/source.rs) enthält pro
+Audio-PES einen MPEG-1-Layer-II-Block mit 384 Byte in drei TS-Paketen.
+Der [Audiotest](../gstreamer/tests/endurance/audio.rs) vergleicht direkt
+nach dem Demuxer jeden komprimierten Block und seinen PTS mit dem
+Eingang. Danach liefern `mpegaudioparse` und `avdec_mp2float` je Block
+1.152 Mono-Samples im Format F32LE bei 48 kHz. Die Prüfung erwartet
+24 ms Dauer, den vorgegebenen PTS und bytegleiche PCM-Daten. Die Referenz
+decodiert dieselben Blöcke mit demselben Audiodecoder ohne TS-Verpackung.
+Sie berücksichtigt den Filterzustand beim ersten Abspielen und prüft, ob
+der zweite und dritte Durchgang übereinstimmen. Das prüft den Transport
+durch die Pipeline. Fehler, die der Audiodecoder in beiden Durchläufen
+identisch erzeugt, bleiben dabei unerkannt.
+
+Die [Zeitmessung](../gstreamer/tests/endurance/sync.rs) erfasst bei jeder
+Übergabe die laufende Zeit derselben Pipeline. Alle 120 ms gehören ein
+Videobild und ein Audioblock mit 12 ms Sollversatz zusammen. Bild 3k
+und Tonblock 5k bilden ab Index null ein Paar. Die Abweichung ist die
+gemessene Audiozeit abzüglich Videozeit und 12 ms. Ein positiver Wert
+bedeutet, dass der Audioblock relativ zum Bild später als geplant eintraf.
+Die Zuordnung über die Indizes bleibt auch bei vertauschter Reihenfolge
+der Rückrufe erhalten.
+
+Für Läufe ab zwei Minuten gelten zwei lokale Stabilitätsgrenzen. Höchstens
+0,1 % der Paare dürfen mehr als eine Bilddauer von 40 ms abweichen. Die
+Mittelwerte der vorzeichenbehafteten Abweichung in der ersten und letzten
+Minute dürfen sich um höchstens 5 ms unterscheiden. Die Zeitstempel der
+Medien selbst müssen durchgehend exakt stimmen. Einzelne verspätete
+Übergaben außerhalb der Paare erscheinen im Maximum je Spur. Die Prüfung
+misst die Übergabe an die Senken. Gerätelatenzen, die Synchronität der
+tatsächlichen Wiedergabe am Bildschirm und die inhaltliche Zuordnung von
+Sprache und Mundbewegungen liegen außerhalb dieser Messung.
+
+### Ergebnisse der zweistündigen Echtzeitläufe
+
+Beide Läufe liefen parallel in getrennten Prozessen unter Linux. Jede
+Pipeline lieferte 180.000 Videobilder und 300.000 Einheiten auf der
+Audio-PID. Alle Medienzeitstempel und geprüften Bildwerte stimmten.
+Beim Sprachtest waren alle 345.600.000 decodierten Mono-Samples bytegleich
+zur direkten Decodierung. Es gab keinen Stillstand. Der RSS blieb in
+beiden Prozessen innerhalb der lokalen Grenze von 16 MiB Zuwachs.
+
+| Messung | Kontrolllauf mit Markern | Lauf mit MP2-Sprache |
+| --- | ---: | ---: |
+| Laufzeit für 7.200 s Medienzeit | 7.200,123 s | 7.200,135 s |
+| RSS nach 30 s / am Ende / höchster Messwert | 15.528 / 15.544 / 15.544 KiB | 56.824 / 56.844 / 56.844 KiB |
+| Größte absolute Abweichung der Videoübergabe vom PTS | 47,079 ms | 43,127 ms |
+| Größte absolute Abweichung der Marker- oder Tonübergabe vom PTS | 69,328 ms | 41,340 ms |
+
+Im Sprachtest betrug die größte absolute Abweichung der **60.000 Paare**
+vom vorgegebenen Bild-Ton-Versatz 25,775 ms. Kein Paar überschritt 40 ms.
+Der Mittelwert lag in der ersten Minute bei −0,375 µs und in der letzten
+bei −0,927 µs. Die Änderung betrug damit −0,552 µs. Einzelne Puffer
+beider Spuren trafen mehr als 40 ms von ihrem jeweiligen PTS entfernt
+ein. Solche Spitzen und der relative Versatz eines Paares sind
+unterschiedliche Messgrößen. Für den Kontrolllauf mit Markern aus
+`7a64aff` liegen nur die Einzelmaxima vor.
+
+Der Messpunkt vor dem Audioparser kam nach Start des Echtzeitlaufs
+hinzu. In einer gesonderten beschleunigten Gegenprobe über dieselben
+zwei Stunden Medienzeit stimmten alle 300.000 komprimierten Blöcke
+und ihre PTS bereits am Demuxerausgang. Die PCM-Prüfung bestand
+erneut. Ein weiterer synchronisierter Lauf mit diesem Messpunkt über
+120 s erfasste 1.000 Paare mit höchstens 0,234 ms Abweichung.
 
 ### M5n wiederholen
 
@@ -738,8 +811,24 @@ MPEG2_PLAYBACK_SECONDS=120 MPEG2_PLAYBACK_SYNC=1 cargo test --locked --release -
 
 `MPEG2_PLAYBACK_SECONDS` ist ein Vielfaches von drei zwischen 3 und
 86.400, Vorgabe 60. `MPEG2_PLAYBACK_SYNC=1` synchronisiert beide
-Senken mit der Pipeline-Uhr. Für drei Stunden in Echtzeit kann die
-Dauer auch im letzten Befehl auf 10.800 Sekunden gesetzt werden.
+Senken mit der Systemuhr. Ohne `MPEG2_PLAYBACK_MP2` verwendet der Test
+Marker. Mit dieser Variablen erwartet er eine lokale MP2-Datei ohne
+Tags mit 5 bis 500 vollständigen Blöcken, mono, 48 kHz, 128 kbit/s,
+ohne Padding und mit wechselndem PCM-Inhalt. Für die ALSA-Sprachprobe
+werden zusätzlich `wavparse`, `avenc_mp2`, `mpegaudioparse` und
+`avdec_mp2float` benötigt. Der folgende Aufruf läuft zwei Stunden.
+
+```sh
+work=$(mktemp -d)
+gst-launch-1.0 -q filesrc location=/usr/share/sounds/alsa/Front_Center.wav ! \
+  wavparse ! avenc_mp2 bitrate=128000 ! filesink location="$work/voice.mp2"
+MPEG2_PLAYBACK_SECONDS=7200 MPEG2_PLAYBACK_SYNC=1 MPEG2_PLAYBACK_MP2="$work/voice.mp2" \
+  cargo test --locked --release -p gst-plugin-mpeg2rs --test endurance \
+  sustained_sd_playback -- --exact --ignored --nocapture
+```
+
+Mit `MPEG2_PLAYBACK_SYNC=0` prüft derselbe Aufruf die komplette Medienzeit
+beschleunigt, ohne das Zeitverhalten der Senken zu bewerten.
 
 ## Wiederholen
 

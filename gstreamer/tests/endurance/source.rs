@@ -1,6 +1,6 @@
 //! Continuous 720 × 576 I/P/B video and an independent 24 ms PES clock.
 //! Build one GOP, then vary only transport headers and track markers.
-use super::{pictures, transport::*};
+use super::{audio, pictures, transport::*};
 
 const START: u64 = (1 << 33) - 90_000; // Cross the PCR/PTS wrap after one second.
 
@@ -41,14 +41,18 @@ fn pictures() -> [Vec<u8>; 3] {
 pub struct Stream {
     pictures: [Vec<u8>; 3],
     video_cc: u8,
+    audio_cc: u8,
+    audio: Option<Vec<u8>>,
     cycle: u64,
 }
 
 impl Stream {
-    pub fn new() -> Self {
+    pub fn new(audio: Option<Vec<u8>>) -> Self {
         Self {
             pictures: pictures(),
             video_cc: 0,
+            audio_cc: 0,
+            audio,
             cycle: 0,
         }
     }
@@ -81,12 +85,28 @@ impl Stream {
                 }
                 bytes.extend(ts);
             }
-            // Opaque counters on the audio PID. No codec or audio device
-            // participates. Five markers span exactly three video frames.
+            // Five 24 ms PES packets span exactly three video frames.
             for n in [0..2, 2..4, 4..5][coded].clone() {
                 let marker = index * 5 + n;
                 let pts = base + 10_800 + 1080 + n * 2160;
-                bytes.extend(pes_at(0x42, marker as u8 & 15, pts, &marker.to_be_bytes()));
+                if let Some(clip) = &self.audio {
+                    let offset = marker as usize % (clip.len() / audio::FRAME) * audio::FRAME;
+                    let mut pes = [0; 14 + audio::FRAME];
+                    pes[..9].copy_from_slice(&[0, 0, 1, 0xc0, 0, 0, 0x80, 0x80, 5]);
+                    pes[4..6].copy_from_slice(&((audio::FRAME + 8) as u16).to_be_bytes());
+                    pes[9..14].copy_from_slice(&timestamp(0x20, pts));
+                    pes[14..].copy_from_slice(&clip[offset..offset + audio::FRAME]);
+                    for (part, payload) in pes.chunks(183).enumerate() {
+                        let mut ts = packet(0x42, self.audio_cc, payload);
+                        self.audio_cc = (self.audio_cc + 1) & 15;
+                        if part > 0 {
+                            ts[1] = 0;
+                        }
+                        bytes.extend(ts);
+                    }
+                } else {
+                    bytes.extend(pes_at(0x42, marker as u8 & 15, pts, &marker.to_be_bytes()));
+                }
             }
         }
         gst::Buffer::from_mut_slice(bytes)
