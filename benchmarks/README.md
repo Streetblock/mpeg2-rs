@@ -1408,6 +1408,195 @@ prüft zwei 17-Bit-Codes und einen Escape, dessen letztes Bit außerhalb
 des Fensters liegt. Er prüft auch einen unvollständig übertragenen
 Pegelwert und eine Überschreitung der letzten Scanposition.
 
+#### Quadranten, Rundung und Sample-Ausgabe der Sparse-IDCT
+
+Im Vergleich zu `16a284d` teilen sich Intra- und Inter-Blöcke den
+[Abschluss der Sparse-IDCT](../src/video/decoder/transform/sparse.rs)
+für MPEG-2. Die Multiplikationen, die schnelle Rückgabe für reine
+Inter-DC-Blöcke, der dichte Pfad und MPEG-1 bleiben unverändert.
+Auf dem Core i9-13900H sank die CPU-Zeit im Decoderkern bei beiden
+Filmen um rund 3 %. In der GStreamer-Kette stieg der Durchsatz bei
+Big Buck Bunny um 2,72 % und bei Tears of Steel um 2,03 %.
+
+**Wo die Zeit anfällt.** Die beiden GStreamer-Profile des
+64-Bit-VLC-Fensters wurden nach Befehlsadressen ausgewertet. Der
+Maschinencode in `.text` war bytegleich zu `16a284d`. Die Prozentwerte
+beziehen sich auf alle 9.118 bzw. 7.191 CPU-Stichproben der jeweiligen
+Kette. Diese Gruppen ersetzen die bisherige Aufteilung nach Quellzeilen.
+Die Anteile sind keine isolierten Laufzeiten einzelner Befehle.
+
+| Arbeit im bisherigen x86-64-Build | Big Buck Bunny | Tears of Steel |
+| --- | ---: | ---: |
+| Vier Teilsummen laden | 0,99 % | 0,88 % |
+| Summen und Differenzen der Spiegelbilder bilden | 2,43 % | 1,95 % |
+| Rundungszuschlag addieren und verschieben | 1,61 % | 1,27 % |
+| Samples in der Quadrantenschleife schreiben | 0,99 % | 0,90 % |
+| Intra-Samples einzeln begrenzen | 0,99 % | 1,14 % |
+| Inter-Block begrenzen, einschließlich Lesen und Schreiben | 2,17 % | 1,89 % |
+| Initialisierung und Schleifensteuerung | 0,49 % | 0,40 % |
+| **Gesamter Abschnitt** | **882 (9,67 %)** | **606 (8,43 %)** |
+
+**Rundung und Spiegelung.** Der Anteil mit zwei geraden Frequenzindizes
+geht in alle vier gespiegelten Samples mit positivem Vorzeichen ein.
+Daher kann der Decoder den Q46-Zuschlag `1 << 45` einmal zu diesem
+Anteil addieren. Die Division durch `2^46` erfolgt für jedes Sample
+erst nach allen Additionen und Subtraktionen. Auch negative Halbstufen
+runden so zur größeren ganzen Zahl. Der bisherige Compiler fasste je
+zwei Zuschläge zusammen. Im untersuchten Maschinencode sinkt die Zahl
+der Zuschläge von 32 auf 16 pro Block. Alle 64 Verschiebungen bleiben.
+
+**Ausgabe.** Intra und Inter erzeugen zunächst 64 vorzeichenbehaftete
+`i16`-Werte. Maximal 16 belegte Positionen und eine zusätzliche
+Paritätskorrektur tragen jeweils höchstens 512 bei. Damit passen auch
+die unbeschnittenen Ergebnisse in `i16`. Eine Prüfung zur Übersetzungszeit
+sichert diese Grenze. Die gemeinsame Funktion `finish` wird separat
+übersetzt. Der x86-64-Build rollt die Schleife vollständig aus und
+spart das vorherige Nullen des Ausgabeblocks. Die Verknüpfung der
+Q46-Summen bleibt skalar. Für Intra begrenzen und packen jetzt vier
+`packuswb`-Befehle die 64 Werte auf 0 bis 255. Bisher gab es pro
+Sample einen bedingten Sprung. Inter begrenzt weiterhin je acht Werte
+gemeinsam auf −256 bis 255.
+
+Die Codeerzeugung hängt von der Zielplattform ab. Ein separater
+`rustc -O`-Build für `aarch64-apple-darwin` verwendet für die
+Intra-Sättigung vier Paare `sqxtun` und `sqxtun2`. Auf
+`thumbv7em-none-eabi` bleibt ein Aufruf von `__aeabi_memclr` für
+den Ausgabeblock erhalten. Laufzeiten liegen nur für Linux auf x86-64 vor.
+
+Eine separat instrumentierte Version zählte 1.926.234 bzw.
+1.444.618 Aufrufe der Quadrantenschleife, davon 556.465 bzw. 424.999
+für Intra. Damit entfallen pro Film rechnerisch 35,6 bzw. 27,2 Millionen
+bedingte Sprünge bei der Intra-Ausgabe. Das sagt nichts darüber aus,
+wie oft die CPU einen Sprung falsch vorhergesagt hätte.
+
+**Vorauswahl.** Pro Film und Serie liefen acht gültige Runden mit
+wechselnder Reihenfolge auf CPU 2. Die höchste mittlere Taktfrequenz
+pro Runde durfte die niedrigste um höchstens 2 % übersteigen. Im
+Übrigen galten die Grenzen des Kernvergleichs weiter unten. Die
+Tabelle zeigt die paarweise Änderung der CPU-Zeit gegenüber der Basis.
+Die drei Serien nutzten die ersten 120, 132 bzw. 144 Bilder. Die
+Beispieldecoder dieser Varianten lieferten für die ersten 144 Bilder
+beider Filme identische I420-Daten.
+
+| Variante | Bilder | Big Buck Bunny | Tears of Steel |
+| --- | ---: | ---: | ---: |
+| Nur Intra blockweise begrenzen | 120 | −1,35 % | −1,39 % |
+| Blockweise begrenzen und Zuschlag teilen, ohne separate Funktion | 132 | −2,48 % | −1,59 % |
+| Patch mit zusätzlicher zeilenweiser Umsortierung | 132 | −1,62 % | −1,92 % |
+| Gemeinsame Funktion mit Rundung über die oberen 32 Bit | 132 | +0,25 % | +0,51 % |
+| Nur Zuschlag teilen | 144 | −0,06 % | +0,08 % |
+| Gemeinsame Funktion und blockweise Begrenzung, bisherige Rundung | 144 | −0,80 % | −0,14 % |
+| Patch mit vertikaler statt horizontaler Verknüpfung zuerst | 144 | −3,88 % | −3,09 % |
+| Patch mit bisheriger Spiegelreihenfolge | 144 | −3,80 % | −3,15 % |
+
+Die Reihenfolge der beiden Achsen ergab keinen klaren Vorteil. Der
+Patch behält die bisherige Reihenfolge bei.
+
+**Decoderkern.** Mit `--steady 2 3500` erfüllten 80 von 86 Paaren die
+Vorgaben. Der mittlere Takt beider Prozesse musste mindestens 3,5 GHz
+betragen und durfte innerhalb eines Paars um höchstens 1,5 % abweichen.
+Weitere Grenzen waren 25 % Systemlast und 10 % Last auf dem zweiten
+Hardware-Thread desselben Kerns. Die Mittelwerte lagen bei 3,78 GHz,
+10,7 % und 0,5 %. Die Messung umfasst Prozessstart, Einlesen, Zerlegen
+und zwei Decodierungen aller Bilder pro Prozess. Jeder Durchgang
+verarbeitet 750 Bilder, bei Rauschen 150. Die Änderung und die mediane
+absolute Abweichung (MAD) beziehen sich auf die paarweisen
+Verhältnisse, die Zeiten auf die Einzelmediane.
+
+| Motiv | CPU µs/Bild Basis → Patch | Änderung paarweise | MAD in Prozentpunkten | Patch schneller |
+| --- | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 633,16 → 614,03 | −3,12 % | 0,57 | 16/16 |
+| Tears of Steel | 491,41 → 476,62 | −3,00 % | 0,17 | 16/16 |
+| SMPTE | 268,38 → 264,99 | −1,41 % | 0,76 | 14/16 |
+| Rauschen | 589,21 → 587,45 | −0,30 % | 0,49 | 11/16 |
+| Ball | 116,38 → 119,49 | +0,29 % | 4,32 | 8/16 |
+
+Beim Ball streuen die Paarverhältnisse besonders stark. Acht Paare
+waren schneller, acht langsamer. Beim Rauschen erreicht nur ein Block
+die geänderte Schleife. Beide Kontrollmotive zeigen keinen eindeutigen
+Effekt.
+
+**GStreamer-Kette.** Die Arbeitsprozesse aus [playback.py](playback.py)
+liefen abwechselnd auf CPU 2 mit denselben Takt- und Lastgrenzen wie
+im Kernvergleich. Die Kette verarbeitet 750 Bilder je Durchlauf vom Start
+bis EOS. 48 von 55 Paaren erfüllten die Kriterien. Der mittlere Takt lag
+bei 3,78 GHz, die Systemlast bei 16,4 % und die Last auf dem zweiten
+Hardware-Thread bei 1,2 %. Die Änderung ist der Median der paarweisen
+Durchsatzverhältnisse. In Klammern steht die MAD in Prozentpunkten.
+
+| Motiv | Bilder/s Basis → Patch | Durchsatz | CPU µs/Bild Basis → Patch | Spitzen-RSS in KiB Basis → Patch | Patch schneller |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 1.473,0 → 1.508,3 | +2,72 % (0,56) | 678,80 → 662,92 | 41.658 → 41.678 | 12/12 |
+| Tears of Steel | 1.856,8 → 1.895,9 | +2,03 % (0,81) | 538,32 → 527,37 | 41.254 → 41.348 | 11/12 |
+| SMPTE | 3.194,6 → 3.205,1 | +0,28 % (0,29) | 313,00 → 311,95 | 41.292 → 41.278 | 9/12 |
+| Ball | 6.482,2 → 6.476,9 | −0,08 % (0,54) | 154,24 → 154,39 | 41.140 → 41.176 | 4/12 |
+
+Bei den Filmen steigt der Durchsatz in 23 von 24 gültigen Paaren.
+Bei SMPTE und Ball liegen die Änderungen innerhalb der Streuung.
+Diese Motive erreichen die Quadrantenschleife nur 56.388 bzw. 87.333
+Mal pro Sequenz. Die paarweisen Änderungen des Spitzen-RSS bleiben
+bei allen vier Motiven kleiner als die jeweilige MAD.
+
+**Erneute Profilierung.** Je 17 zusätzliche Wiedergaben pro Build und
+Film bei 997 Hz bestätigen die Richtung der Änderung. Die Tabelle
+fasst die Quadrantenschleife und die anschließende Begrenzung zusammen.
+Beim Patch zählen auch die Aufrufe von `finish` dazu.
+
+| Film | Basis | Patch | Davon `finish` | Davon Intra-Ausgabe | Davon Inter-Ausgabe |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 839/8.830 (9,50 %) | 662/8.671 (7,63 %) | 4,89 % | 0,55 % | 2,13 % |
+| Tears of Steel | 617/7.015 (8,80 %) | 524/6.874 (7,62 %) | 4,84 % | 0,54 % | 2,21 % |
+
+Alle Prozentwerte beziehen sich auf die jeweilige gesamte Kette. Die
+größte verbleibende Einzelaufgabe in `finish` ist das Zusammenführen
+der Teilsummen mit 162 bzw. 114 Stichproben. Die getrennte Inter-Ausgabe
+umfasst das Laden, Begrenzen und Schreiben der Differenzen vor der
+Addition zur Bewegungsvorhersage. Sie wäre ein eigener Messpunkt für
+einen Versuch, temporäre Schreib- und Lesevorgänge zu sparen.
+
+**Korrektheit.** Der neue Test prüft die vier Vorzeichenkombinationen,
+Werte unmittelbar unter, auf und über positiven und negativen Halbstufen
+sowie die Addition zweier Viertel. Er berechnet die erwarteten Samples
+mit euklidischer Division und Rest. Eine zusätzliche lokale Prüfung
+verglich die schmale und die breite Ausgabe mit einer `i128`-Referenz.
+Sie prüfte für jede Halbstufe zwischen −8.704 und +8.704 drei Q46-Werte
+mit Abstand −1, 0 und +1, jeweils mit dem Beitrag in einer der vier
+Gruppen oder auf alle verteilt. Alle 1.044.480 Ergebnisse stimmten.
+Die bestehenden Tests vergleichen weiterhin mit dem direkten
+zweidimensionalen Q23-Produkt. Alle 3.810 I420-Bilder aus acht
+MPEG-1/2-Elementarströmen waren bytegleich zur Basis. Bei vier
+Transportströmen stimmten alle 3.000 PTS und SHA-256-Bildprüfsummen
+überein. Im Plugin wächst `.text` um 256 Bytes,
+`.rodata` bleibt gleich. `intra_block::<false>` reserviert auf x86-64
+128 Bytes mehr auf dem Stack. Der Patch benötigt keine Heap-Allokation.
+
+**Kernvergleich wiederholen.** Der [Vergleich](decoder_compare.py)
+prüft vor der Zeitmessung per SHA-256, dass die beiden Beispieldecoder
+für den gesamten Elementarstrom dieselben I420-Daten liefern. Anschließend
+laufen die [Messprozesse](decoder.rs) in wechselnder Reihenfolge.
+`--steady` nutzt `taskset`, `/proc/stat` und `scaling_cur_freq` unter Linux.
+Bei Überschreitung der Last- oder Taktgrenzen wird das Paar verworfen
+und nach einem Warmlauf wiederholt. Python ab 3.11 verwenden und die CPU
+sowie die Pfade zu den lokalen Elementarströmen anpassen.
+
+```sh
+set -eu
+work=$(mktemp -d)
+export CARGO_PROFILE_RELEASE_DEBUG=1
+for revision in 16a284d HEAD; do
+  root="$work/$revision"
+  mkdir "$root"
+  git archive "$revision" | tar -x -C "$root"
+  CARGO_BUILD_BUILD_DIR="$root/build-out" cargo build --locked --release \
+    -p mpeg2 --features alloc --lib --example decode \
+    --manifest-path "$root/Cargo.toml" --target-dir "$root/target"
+  rustc --edition=2024 -O benchmarks/decoder.rs \
+    --extern mpeg2="$root/target/release/libmpeg2.rlib" -o "$root/target/release/decoder"
+done
+python3 benchmarks/decoder_compare.py --rounds 16 --steady 2 3500 \
+  "$work/16a284d/target/release" "$work/HEAD/target/release" bbb.m2v steel.m2v
+```
+
 #### Vergleich wiederholen
 
 Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
@@ -1415,12 +1604,14 @@ Zusätzlich zu den [Voraussetzungen für M5n](#m5n-wiederholen) werden
 eigenes Plugin-Verzeichnis und eine eigene Registry. `--compare` prüft
 zuerst die geladenen Dateien sowie Zeitstempel und SHA-256 je Bild.
 Die Messläufe gehen wie oben direkt an `fakesink`. Die Befehle vergleichen
-das 64-Bit-Fenster mit `bc62fa3`. Für Variante C im Checkout von
-`bc62fa3` die Basis `base=6f14e3b` wählen. Für die Sparse-IDCT im Checkout
-von `6f14e3b` die Basis `base=004a229` wählen. Für den Vergleich der
-Bewegungskompensation im Checkout von `004a229` die Basis `base=14a87ee`
-wählen. Für den IDCT-Vergleich im Checkout von `14a87ee` die Basis
-`base=fcec5c0` und für die zweite Serie `--rounds 24` wählen.
+die gemeinsame Quadrantenausgabe mit `16a284d`. Für das 64-Bit-Fenster
+im Checkout von `16a284d` die Basis `base=bc62fa3` wählen. Für Variante C
+im Checkout von `bc62fa3` die Basis `base=6f14e3b` wählen. Für die
+Sparse-IDCT im Checkout von `6f14e3b` die Basis `base=004a229` wählen.
+Für den Vergleich der Bewegungskompensation im Checkout von `004a229`
+die Basis `base=14a87ee` wählen. Für den IDCT-Vergleich im Checkout
+von `14a87ee` die Basis `base=fcec5c0` und für die zweite Serie
+`--rounds 24` wählen.
 Für den Bitleser-Vergleich
 im Checkout von `fcec5c0` die Basis `base=cf7f183` wählen, für den
 AC-Vergleich bei `cf7f183` die Basis `base=ed88749`. Für den ersten
@@ -1429,7 +1620,7 @@ und `cpu=6` setzen. Die früheren Messungen liefen mit `--rounds 12`.
 
 ```sh
 work=$(mktemp -d)
-base=bc62fa3
+base=16a284d
 cpu=2
 mkdir "$work/base"
 git archive "$base" | tar -x -C "$work/base"

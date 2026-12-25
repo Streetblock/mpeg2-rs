@@ -5,6 +5,11 @@ use super::{C4, axis};
 // mismatch control, including the DC predictor in intra blocks.
 pub(super) const LIMIT: u32 = 16;
 
+// Each saturated coefficient contributes at most 2048 / 4 per sample.
+// Even with an extra mismatch term, both paths can narrow to i16 before
+// clamping the complete block to the intra or inter output range.
+const _: () = assert!((LIMIT + 1) * 512 <= i16::MAX as u32);
+
 // Each Q46 basis image needs just its top-left 4x4 quadrant. The other
 // quadrants follow by reflection, negating odd frequencies on each axis.
 // Generate the 8 KiB table from the same Q23 weights as the separable IDCT.
@@ -86,14 +91,23 @@ pub(super) fn samples<const INTRA: bool, T: Copy + Default>(
         }
     }
 
-    // Combine all signed products before the single Q46 rounding step.
-    let sample = |v: i64| convert((v + (1 << 45)) >> 46);
+    finish(&sums, convert)
+}
+
+// Keep the output loop separate from accumulation so both paths can
+// share the same transform and clamp contiguous samples afterwards.
+#[inline(never)]
+fn finish<T: Copy + Default>(sums: &[[i64; 16]; 4], convert: impl Fn(i64) -> T) -> [T; 64] {
+    // The even-even term has a positive sign in every quadrant. Add the
+    // rounding bias once per quartet, then shift only the complete sums.
+    let sample = |v: i64| convert(v >> 46);
     let mut out = [T::default(); 64];
     for y in 0..4 {
         for x in 0..4 {
             let i = y * 4 + x;
-            let a = sums[0][i] + sums[1][i];
-            let b = sums[0][i] - sums[1][i];
+            let even = sums[0][i] + (1 << 45);
+            let a = even + sums[1][i];
+            let b = even - sums[1][i];
             let c = sums[2][i] + sums[3][i];
             let d = sums[2][i] - sums[3][i];
             out[8 * y + x] = sample(a + c);
@@ -103,4 +117,39 @@ pub(super) fn samples<const INTRA: bool, T: Copy + Default>(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finish;
+
+    #[test]
+    fn reflected_samples_round_once_at_signed_half_steps() {
+        const Q: i64 = 1 << 46;
+        let mut sums = [[0; 16]; 4];
+        for i in 0..16 {
+            let j = i as i64;
+            sums[0][i] = (17 * j - 128) * Q + Q / 2 + [-1, 0, 1][i % 3];
+            sums[1][i] = 5 * Q;
+            sums[2][i] = 127 * Q;
+            sums[3][i] = (j + 1) * Q;
+        }
+        // Two fractions that cross a rounding boundary only when added.
+        sums[0][15] = Q / 4;
+        sums[1][15] = Q / 4;
+
+        let raw = finish(&sums, |v| v);
+        let narrow = finish(&sums, |v| v as i16);
+        for y in 0..8 {
+            for x in 0..8 {
+                let i = 4 * y.min(7 - y) + x.min(7 - x);
+                let sx = if x < 4 { 1 } else { -1 };
+                let sy = if y < 4 { 1 } else { -1 };
+                let v = sums[0][i] + sx * sums[1][i] + sy * sums[2][i] + sx * sy * sums[3][i];
+                let expected = v.div_euclid(Q) + i64::from(v.rem_euclid(Q) >= Q / 2);
+                assert_eq!(raw[8 * y + x], expected, "({x}, {y})");
+                assert_eq!(i64::from(narrow[8 * y + x]), expected, "({x}, {y})");
+            }
+        }
+    }
 }
