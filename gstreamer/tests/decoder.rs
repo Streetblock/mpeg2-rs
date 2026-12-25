@@ -490,6 +490,25 @@ fn upstream_damage_and_gaps_invalidate_unrefreshed_prediction() {
 }
 
 #[test]
+fn raw_caps_prefer_sequence_color_and_keep_input_color_for_unusable_matrices() {
+    for (matrix, expected) in [(6, "bt601"), (2, "bt709"), (0, "bt709")] {
+        let mut h = decoder(); // Upstream signals BT.709.
+        let mut key = low_delay(16);
+        // H.262 §6.2.2.4. A 16 × 16 display with SMPTE 170M primaries
+        // and transfer. An unspecified or RGB matrix cannot describe I420.
+        key.splice(
+            22..22,
+            [0, 0, 1, 0xb5, 0x23, 6, 6, matrix, 0, 0x42, 0, 0x80],
+        );
+        push(&mut h, &key, 0);
+        let caps = h.sinkpad().unwrap().current_caps().unwrap();
+        let raw = caps.structure(0).unwrap();
+        assert_eq!(raw.get::<&str>("colorimetry").unwrap(), expected);
+        assert_eq!(raw.get::<&str>("chroma-site").unwrap(), "mpeg2");
+    }
+}
+
+#[test]
 fn picture_timing_and_visible_planes_follow_sequence_changes() {
     let mut h = decoder();
     for (side, ms) in [(16, 1000), (10, 1040)] {

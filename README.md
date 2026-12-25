@@ -355,13 +355,13 @@ gst-inspect-1.0 mpeg2rs
 ```
 
 This example generates 50 frames including B-pictures and decodes
-them to planar I420 with the Rust decoder. The installed libav plugin
-provides the encoder.
+them to planar I420 with the Rust decoder. It uses `mpeg2enc` from
+GStreamer's Bad Plug-ins.
 
 ```sh
 gst-launch-1.0 -q videotestsrc num-buffers=50 pattern=ball motion=sweep ! \
   video/x-raw,format=I420,width=352,height=288,framerate=25/1 ! \
-  avenc_mpeg2video max-bframes=2 gop-size=25 ! rsmpeg2videoparse ! \
+  mpeg2enc format=3 b-per-refframe=2 ! rsmpeg2videoparse ! \
   rsmpeg2videodec ! video/x-raw,format=I420 ! fakesink sync=false
 ```
 
@@ -373,6 +373,11 @@ picture immediately. Otherwise EOS drains it. A flush discards pending
 output. After a discontinuity supply a fresh sequence header.
 Gaps and corrupted input invalidate prediction, including any partial
 refresh. A complete P-picture can resume output with its own timestamp.
+
+For I420 output the decoder uses the sequence colour description, then
+the input caps. If neither provides a usable YUV matrix, it signals
+GStreamer's SD default (BT.601) explicitly. This preserves the different
+MPEG-1 and MPEG-2 chroma positions on GStreamer 1.24.
 
 To play MPEG-2 with a reserved aspect code, set both properties before
 starting playback. Each defaults to `false` and can be set in NULL or READY.
@@ -511,9 +516,13 @@ only when concrete integrations need it.
 ## CI and release checks
 
 The [GitHub workflow](https://github.com/Streetblock/mpeg2-rs/blob/main/.github/workflows/ci.yml)
-tests the core separately before the workspace enables `alloc`. Its two
-libav comparisons use generated streams. Keep local conformance files,
-real-time tests and long playback measurements out of public CI.
+tests the core separately before the workspace enables `alloc`. Ubuntu
+24.04 and 26.04 both compare generated streams with libav, including
+open and closed GOPs with B-pictures. The additional 50-picture I/P test
+runs on 26.04. On 24.04 the external `avenc_mpeg2video` encoder drops
+frames due to duplicate timestamps while generating that input.
+Keep local conformance files, real-time tests and long playback
+measurements out of public CI.
 
 From a clean checkout, review the [changes](CHANGELOG.md), check licenses
 and inspect the standalone `mpeg2` archive before a release.

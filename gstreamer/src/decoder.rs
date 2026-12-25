@@ -488,7 +488,24 @@ impl Output {
                 Some(&self.input),
             )?;
             let fraction = |(n, d): (u32, u32)| gst::Fraction::new(n as i32, d as i32);
-            let color = seq.color.map(crate::video::colorimetry);
+            // GStreamer 1.24 also resets chroma-site when it has to infer
+            // colorimetry. Signal the SD I420 default explicitly if neither
+            // the sequence nor the input caps provide a usable YUV matrix.
+            use gst_video::VideoColorMatrix as Matrix;
+            let color = seq
+                .color
+                .map(crate::video::colorimetry)
+                .into_iter()
+                .chain([state.info().colorimetry()])
+                .find(|c| !matches!(c.matrix(), Matrix::Unknown | Matrix::Rgb))
+                .unwrap_or_else(|| {
+                    gst_video::VideoColorimetry::new(
+                        gst_video::VideoColorRange::Range16_235,
+                        Matrix::Bt601,
+                        gst_video::VideoTransferFunction::Bt601,
+                        gst_video::VideoColorPrimaries::Smpte170m,
+                    )
+                });
             // Do not inherit a guessed MPEG-1 ratio from an upstream parser
             // for a reserved MPEG-2 code. Raw video defaults to square pixels.
             let par = crate::video::pixel_aspect_ratio(seq).unwrap_or_else(|| {
@@ -502,7 +519,7 @@ impl Output {
             });
             let info = VideoInfo::builder_from_info(state.info())
                 .fps(fraction(seq.frame_rate))
-                .colorimetry_if_some(color.as_ref())
+                .colorimetry(&color)
                 .par(par)
                 // MPEG-1 centres chroma horizontally, MPEG-2 cosites it
                 // with the left luma column (H.262 Annex D.9.4).

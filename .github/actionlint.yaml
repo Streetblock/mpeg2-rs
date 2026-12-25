@@ -1,0 +1,4 @@
+# GitHub-hosted runner missing from actionlint 1.7.12's built-in labels.
+# This extends the linter's label list only.
+self-hosted-runner:
+  labels: [ubuntu-26.04]

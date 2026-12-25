@@ -15,7 +15,11 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,6 +49,8 @@ jobs:
       # Only select generated inputs. Local files, clock and endurance tests stay opt-in.
       - name: Compare generated pictures and timestamps with libav
         shell: bash
+        env:
+          IMAGE: ${{ matrix.os }}
         run: |
           cargo build --locked -p gst-plugin-mpeg2rs
           compare_generated_stream() {
@@ -55,7 +61,12 @@ jobs:
             "${cmd[@]}"
           }
           compare_generated_stream decoder dynamic::cbr::independent_decoder_confirms_order_and_pts_on_the_same_stream
-          compare_generated_stream reference predicted_pictures_match_libav_across_two_gops
+          compare_generated_stream reference b_picture_pixels_and_timestamps_match_libav_for_open_and_closed_groups
+          # Noble's avenc_mpeg2video drops alternate input frames due to
+          # duplicate PTS. Keep the full 50-picture check on the newer encoder.
+          if [[ "$IMAGE" != ubuntu-24.04 ]]; then
+            compare_generated_stream reference predicted_pictures_match_libav_across_two_gops
+          fi
       - name: Package and verify the standalone library
         run: cargo package --locked -p mpeg2 --all-features
 

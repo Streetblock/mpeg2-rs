@@ -199,7 +199,12 @@ fn switching_versions_drains_each_sequence_and_renegotiates_chroma() {
     let mut sites = vec![];
     while let Some(event) = h.try_pull_event() {
         if let gst::EventView::Caps(caps) = event.view() {
-            sites.push(VideoInfo::from_caps(caps.caps()).unwrap().chroma_site());
+            // Check the actual caps as well as a downstream consumer's interpretation.
+            let raw = caps.caps().structure(0).unwrap();
+            assert_eq!(raw.get::<&str>("colorimetry").unwrap(), "bt601");
+            let site = VideoInfo::from_caps(caps.caps()).unwrap().chroma_site();
+            assert_eq!(raw.get::<&str>("chroma-site").unwrap(), site.to_string());
+            sites.push(site);
         }
     }
     use VideoChromaSite as Site;

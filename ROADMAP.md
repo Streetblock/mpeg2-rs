@@ -19,8 +19,8 @@ und die [Bewertung der Eingabeströme](benchmarks/CONFORMANCE.md#abnahme-der-ein
 haben getrennte Prüfkriterien. Der formale Nachweis bleibt offen.
 **M5n** hat die lokalen Stabilitätsprüfungen einschließlich zweier
 zweistündiger Echtzeitläufe bestanden. **M5o** bereitet `mpeg2 0.2.0`
-vor. Die lokalen Prüfungen sind bestanden. Der erste Lauf auf GitHub
-Actions und die Freigabe auf crates.io stehen noch aus. Als nächster
+vor. Die CI prüft die Wiedergabe mit zwei GStreamer-Versionen.
+Die Freigabe auf crates.io steht noch aus. Als nächster
 Entwicklungsschritt folgt der Encoder für I-Bilder.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
@@ -41,7 +41,7 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M4 · umgesetzt | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
 | M5a–m · formale Abnahme offen | SD-Video decodieren und in GStreamer anzeigen | M4 |
 | M5n · lokal bestanden | Live-Wiedergabe, Dauerbetrieb und Wiederanlauf prüfen | M3–M5m |
-| M5o · lokal geprüft | Öffentliche CI, API-Prüfung und Vorbereitung von `mpeg2 0.2.0` | M5n |
+| M5o · umgesetzt | Öffentliche CI, API-Prüfung und Vorbereitung von `mpeg2 0.2.0` | M5n |
 | M6a–d · vorbereitet | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
 | M7 | Video- und Audiospuren in TS verpacken | M2 und M3, unabhängig vom eigenen Encoder testbar |
 | M8 | Durchgängige Aufnahme und Wiedergabe für MP@ML freigeben | M3–M7 |
@@ -221,7 +221,7 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5l · lokaler Vergleich umgesetzt | Statische Rechengenauigkeit bei identischen Referenzbildern | Zweiter Rechenweg für Prädiktion, inverse Quantisierung und IDCT. Unabhängige vollständige Referenz und Normabgleich bleiben offen. |
 | 5m · lokale Prüfung umgesetzt | Dynamische Ausgabe bei kontrollierter Zufuhr, Bildzeiten und Feldfolge | Testuhr, synchronisierte GStreamer-Senke und Zeitprüfung der 43 lokalen Ströme. Normative Messbedingungen und Toleranzen bleiben offen. |
 | 5n · lokal bestanden | Stabilität der vollständigen Wiedergabekette | Live-Test, Zeitversatz mit decodiertem MP2-Ton, Dauerbetrieb, Rückstau, Paketverlust und Neustart |
-| 5o · lokal geprüft | Automatisierte Tests und API-Prüfung | Probelauf für `mpeg2 0.2.0`, erster GitHub-Lauf offen |
+| 5o · umgesetzt | Automatisierte Tests und API-Prüfung | Probelauf für `mpeg2 0.2.0` und GitHub Actions |
 
 **M5a · I-Bilder**
 
@@ -450,7 +450,7 @@ trennen Durchsatz, Medienzeit und tatsächlich verstrichene Zeit.
 
 - [x] [CI](.github/workflows/ci.yml) mit eigenen Testströmen einrichten.
   Sie prüft Formatierung, Clippy, Dokumentation, den Kern mit und ohne
-  `alloc`, vier Cross-Build-Ziele und GStreamer samt zwei libav-Vergleichen.
+  `alloc`, vier Cross-Build-Ziele und GStreamer mit libav-Vergleichen.
   ISO-Material, Echtzeitprüfungen und Dauerläufe bleiben lokal.
 - [x] API mit dem veröffentlichten Paket 0.1.0 vergleichen. Die
   [Migrationshinweise](CHANGELOG.md) erklären das zusätzliche Feld
@@ -467,7 +467,10 @@ trennen Durchsatz, Medienzeit und tatsächlich verstrichene Zeit.
   [Veröffentlichungsablauf](README.md#ci-and-release-checks) ohne Upload
   ausführen. Die [Plugin-Installation](README.md#gstreamer-plugin) bleibt
   unabhängig von crates.io.
-- [ ] Nach dem Push den ersten Lauf auf GitHub Actions prüfen.
+- [x] Den [ersten GitHub-Lauf](https://github.com/Streetblock/mpeg2-rs/actions/runs/51698262277)
+  auswerten. Der Wechsel der Chroma-Position zwischen MPEG-1 und MPEG-2
+  wird unter GStreamer 1.24 und 1.28 geprüft. Beide Umgebungen vergleichen
+  offene und geschlossene Bildgruppen mit libav.
   Eine Veröffentlichung erfordert einen gesonderten Auftrag.
 
 ### M6 · Encoder
