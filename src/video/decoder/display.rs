@@ -22,6 +22,13 @@ use super::{DecodeError, Decoder, Frame, MacroblockBits, PictureInfo, Prediction
 ///             Ok(None) | Err(DecodeError::MissingReference) => continue,
 ///             Err(error) => return Err(error),
 ///         }
+///         // At a sequence switch, both the old and new picture can be ready.
+///         if (decoder.pending_sequence().is_some_and(|s| s.low_delay)
+///             || decoder.pending_picture().is_some_and(|p| p.coding_type == 4))
+///             && let Some((pts, frame)) = decoder.drain()
+///         {
+///             display(pts, frame);
+///         }
 ///     }
 ///     if let Some((pts, frame)) = decoder.drain() {
 ///         display(pts, frame);

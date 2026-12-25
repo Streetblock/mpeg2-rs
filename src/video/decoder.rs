@@ -22,14 +22,10 @@ use vectors::{Prediction, Predictors};
 pub enum DecodeError {
     /// P- or B-picture passed to the intra-only decoder.
     NotIntra,
-    /// Some samples still depend on a missing reference. Keep feeding pictures
-    /// in coded order so that gradual MPEG-2 intra refresh can finish.
-    MissingReference,
-    /// A valid first field was retained. Supply its partner to finish the frame.
-    NeedSecondField,
     /// Unsupported dimensions or chroma format.
     Unsupported,
-    /// Missing sequence or malformed headers, or more than one input frame.
+    /// Missing sequence, malformed headers, a coded picture exceeding
+    /// [the parser limit](super::MAX_PICTURE_BYTES) or more than one input frame.
     InvalidPicture,
     /// End of a slice or matrix before all required bits were available.
     Truncated,
@@ -37,8 +33,13 @@ pub enum DecodeError {
     InvalidVlc,
     /// The slice layout is incomplete, overlaps or has an illegal skip.
     Coverage,
-    /// A frame buffer could not be reserved.
+    /// A picture buffer or the optional prediction count grid could not be reserved.
     Allocation,
+    /// Some samples still depend on a missing reference. Keep feeding pictures
+    /// in coded order so that gradual MPEG-2 intra refresh can finish.
+    MissingReference,
+    /// A valid first field was retained. Supply its partner to finish the frame.
+    NeedSecondField,
 }
 
 impl fmt::Display for DecodeError {

@@ -18,9 +18,10 @@ Die [Abnahme des Decoders](benchmarks/CONFORMANCE.md#abnahme-des-decoders)
 und die [Bewertung der Eingabeströme](benchmarks/CONFORMANCE.md#abnahme-der-eingabeströme)
 haben getrennte Prüfkriterien. Der formale Nachweis bleibt offen.
 **M5n** hat die lokalen Stabilitätsprüfungen einschließlich zweier
-zweistündiger Echtzeitläufe bestanden. Als Nächstes bereitet **M5o**
-die öffentliche CI und die nächste Crate-Version vor. Anschließend beginnt
-der Encoder mit I-Bildern.
+zweistündiger Echtzeitläufe bestanden. **M5o** bereitet `mpeg2 0.2.0`
+vor. Die lokalen Prüfungen sind bestanden. Der erste Lauf auf GitHub
+Actions und die Freigabe auf crates.io stehen noch aus. Als nächster
+Entwicklungsschritt folgt der Encoder für I-Bilder.
 
 Das erste gemeinsame Ziel ist **MPEG-2 Video im Main Profile @ Main Level
 (MP@ML) über MPEG-2 Transport Stream**. Es umfasst progressives und
@@ -40,7 +41,7 @@ separates Vorhaben. Die Abdeckung weiterer Profile folgt unten.
 | M4 · umgesetzt | MPEG-2-Videobilder erkennen und als Parser-Element ausgeben | Kern ab M1, Plugin-Gerüst aus M3 |
 | M5a–m · formale Abnahme offen | SD-Video decodieren und in GStreamer anzeigen | M4 |
 | M5n · lokal bestanden | Live-Wiedergabe, Dauerbetrieb und Wiederanlauf prüfen | M3–M5m |
-| M5o | Öffentliche CI, API-Prüfung und Vorbereitung von `mpeg2 0.2.0` | M5n |
+| M5o · lokal geprüft | Öffentliche CI, API-Prüfung und Vorbereitung von `mpeg2 0.2.0` | M5n |
 | M6a–d · vorbereitet | Rohbilder als MPEG-2-Video codieren | Rekonstruktion aus M5 |
 | M7 | Video- und Audiospuren in TS verpacken | M2 und M3, unabhängig vom eigenen Encoder testbar |
 | M8 | Durchgängige Aufnahme und Wiedergabe für MP@ML freigeben | M3–M7 |
@@ -220,7 +221,7 @@ vergleicht Bildgrenzen, Nutzdaten, Durchsatz und Speicherbedarf.
 | 5l · lokaler Vergleich umgesetzt | Statische Rechengenauigkeit bei identischen Referenzbildern | Zweiter Rechenweg für Prädiktion, inverse Quantisierung und IDCT. Unabhängige vollständige Referenz und Normabgleich bleiben offen. |
 | 5m · lokale Prüfung umgesetzt | Dynamische Ausgabe bei kontrollierter Zufuhr, Bildzeiten und Feldfolge | Testuhr, synchronisierte GStreamer-Senke und Zeitprüfung der 43 lokalen Ströme. Normative Messbedingungen und Toleranzen bleiben offen. |
 | 5n · lokal bestanden | Stabilität der vollständigen Wiedergabekette | Live-Test, Zeitversatz mit decodiertem MP2-Ton, Dauerbetrieb, Rückstau, Paketverlust und Neustart |
-| 5o · geplant | Automatisierte Tests und API-Prüfung | Vorbereitung von `mpeg2 0.2.0` |
+| 5o · lokal geprüft | Automatisierte Tests und API-Prüfung | Probelauf für `mpeg2 0.2.0`, erster GitHub-Lauf offen |
 
 **M5a · I-Bilder**
 
@@ -447,16 +448,27 @@ trennen Durchsatz, Medienzeit und tatsächlich verstrichene Zeit.
 
 ### M5o · CI und Vorbereitung von mpeg2 0.2.0
 
-- [ ] Öffentliche CI mit selbst erzeugten Testströmen einrichten.
-  Formatierung, Clippy, Kern mit und ohne `alloc`, Portabilität und die
-  GStreamer-Integration prüfen. ISO-Material bleibt vollständig lokal.
-  Mehrstundenmessungen und Tests mit engen Echtzeitgrenzen separat ausführen.
-- [ ] Öffentliche API, Fehlerverhalten, Puffergrenzen und Beispiele für
-  die Wiedergabe prüfen. Änderungen seit 0.1.0 und verbleibende Grenzen
-  von Decoder, Seek und Plattformunterstützung dokumentieren.
-- [ ] Lizenzprüfung und Paketprüfung durchführen. Die Freigabe des
-  Kern-Crates und die Installation des Plugins getrennt dokumentieren.
-  Die Veröffentlichung erfolgt erst nach gesondertem Auftrag.
+- [x] [CI](.github/workflows/ci.yml) mit eigenen Testströmen einrichten.
+  Sie prüft Formatierung, Clippy, Dokumentation, den Kern mit und ohne
+  `alloc`, vier Cross-Build-Ziele und GStreamer samt zwei libav-Vergleichen.
+  ISO-Material, Echtzeitprüfungen und Dauerläufe bleiben lokal.
+- [x] API mit dem veröffentlichten Paket 0.1.0 vergleichen. Die
+  [Migrationshinweise](CHANGELOG.md) erklären das zusätzliche Feld
+  `AccessUnit::mpeg1` und die neuen Fehler `MissingReference` und
+  `NeedSecondField`. Tests prüfen die 16-MiB-Grenze, den Wiederanlauf
+  und den Wechsel zur sofortigen Bildausgabe.
+- [x] Das [Wiedergabebeispiel](examples/decode.rs) und das separat
+  installierte Plugin mit demselben selbst erzeugten Transportstrom
+  vergleichen. Bei 50 Bildern mit 352 × 288 Pixeln stimmten alle
+  7.603.200 I420-Bytes überein. Die größte Abweichung zu libav betrug
+  zwei Stufen pro Sample.
+- [x] Lizenzen des Workspace und Inhalt des Kernpakets prüfen, das
+  entpackte Crate mit beiden Feature-Konfigurationen testen und den
+  [Veröffentlichungsablauf](README.md#ci-and-release-checks) ohne Upload
+  ausführen. Die [Plugin-Installation](README.md#gstreamer-plugin) bleibt
+  unabhängig von crates.io.
+- [ ] Nach dem Push den ersten Lauf auf GitHub Actions prüfen.
+  Eine Veröffentlichung erfordert einen gesonderten Auftrag.
 
 ### M6 · Encoder
 

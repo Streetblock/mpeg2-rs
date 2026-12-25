@@ -8,6 +8,9 @@ elementary streams with `Demuxer`, or to decode I/P/B and MPEG-1 D pictures with
 `video::Parser` requires no features. The workspace also provides a
 [GStreamer plugin](#gstreamer-plugin). This project is independent of the MPEG group.
 
+See the [migration notes for 0.2.0](CHANGELOG.md) if you use the video API
+from 0.1.0. The plugin is built separately from a source checkout.
+
 | Input frame | Returned bytes |
 | --- | --- |
 | 188-byte MPEG-TS | Complete frame |
@@ -45,7 +48,8 @@ scrambling flags before using the payload.
 
 ## Try a stream
 
-Use Rust 1.95 or newer for the examples and tests. From a checkout, run
+Use Rust 1.95 or newer for the core examples and tests. The locked plugin
+dependencies require Rust 1.96 or newer. From a checkout, run
 
 ```sh
 cargo test --locked
@@ -128,7 +132,11 @@ unconsumed prefix. After `Step::Skip` or `Step::Picture`, consume exactly the
 reported size and repeat. Set `eof` for the last chunk and keep it set until
 the input is empty. Call `reset` on seek. The parser needs no heap and
 resumes scanning where it stopped. The default limit is 16 MiB per coded
-picture plus four bytes of lookahead. Use `Parser::with_limit` to lower it.
+picture plus four bytes of lookahead. `Parser::with_limit` clamps the
+requested size to 1 byte through 16 MiB. Check for `Reject::TooLarge`
+on a skip. The decoder uses its own default parser and reports a framing
+failure as `DecodeError::InvalidPicture`. To enforce a smaller limit,
+pass only accepted units to the decoder. Each field has its own limit.
 
 One picture can span PES boundaries, and a single PES can carry several
 pictures. Each output includes any leading sequence and group headers. A
@@ -154,17 +162,27 @@ For codes 5–15 the original `Sequence::aspect_ratio_code` is preserved and
 `reset()` and is also available on `Decoder` and `IntraDecoder`. Code 0
 remains forbidden. MPEG-1 keeps its own aspect table. The standalone
 `video::sequence` function always checks for defined MPEG-2 values.
-See the [profile checks](benchmarks/CONFORMANCE.md#lep-11-im-decodervergleich).
+See the [profile checks](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/CONFORMANCE.md#lep-11-im-decodervergleich).
 
 ## Decode MPEG video
 
-With `alloc`, the development version decodes non-scalable 4:2:0 video
+With `alloc`, the library decodes non-scalable 4:2:0 video
 with even dimensions up to 720 × 576 for MPEG-2 and 768 × 576 for MPEG-1.
 The MPEG-2 path handles frame and field pictures,
 frame and field DCT, 16×8 and dual-prime prediction, bidirectional motion
 compensation, half-sample interpolation and skipped macroblocks.
 The MPEG-1 path also supports full-pel motion, slices spanning multiple
 rows, MPEG-1 quantisation and escapes, and DC-only D-picture sequences.
+
+The [decode example](examples/decode.rs) reads the elementary stream
+extracted by [demux](#demultiplex-a-program) and writes visible Y, Cb and
+Cr rows in display order. Raw I420 carries no dimensions or timestamps.
+This example expects a fixed resolution and stops on damaged input or an
+unpaired final field. Discard its output on failure.
+
+```sh
+cargo run --locked --release --features alloc --example decode < video.m2v > video.i420
+```
 
 | API | Output | Reusable picture buffers |
 | --- | --- | --- |
@@ -205,6 +223,13 @@ fn play<'a>(
             Ok(None) | Err(DecodeError::MissingReference) => continue,
             Err(error) => return Err(error),
         }
+        // At a sequence switch, both the old and new picture can be ready.
+        if (decoder.pending_sequence().is_some_and(|s| s.low_delay)
+            || decoder.pending_picture().is_some_and(|p| p.coding_type == 4))
+            && let Some((pts, frame)) = decoder.drain()
+        {
+            show(pts, frame);
+        }
     }
     if let Some((pts, frame)) = decoder.drain() {
         show(pts, frame);
@@ -225,6 +250,8 @@ Two I/P buffers alternate. B-pictures use a third buffer on demand and
 never overwrite references. Each buffer holds at most 622,080 sample
 bytes for MPEG-2 or 663,552 for MPEG-1. Each plane has its own stride and visible dimensions. Use `rows()`
 for visible rows and `data()` for macroblock-padded storage.
+Failure to reserve picture storage or the optional prediction count grid
+returns `DecodeError::Allocation`. Resetting retains reusable capacity.
 
 After a seek or input change, call `reset()` and resume with a sequence
 header. A broken link, a closed group or a missing earlier reference
@@ -268,7 +295,7 @@ Use `Decoder::new().check_prediction_counts()` or
 [H.262 §7.6](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=92).
 Read `prediction_counts()` after each input, even when output is delayed.
 The report covers the supplied picture or field pair. Violations do not
-interrupt playback. The [local checker](benchmarks/examples/mpml.rs)
+interrupt playback. The [local checker](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/examples/mpml.rs)
 enables these diagnostics and reports the first offending macroblock.
 
 The counter follows the same macroblock position across reference pictures,
@@ -285,7 +312,7 @@ over 4,608 bits and the number beyond the two exceptions per horizontal row
 allowed for 4:2:0 by [H.262 §8.2, Table 8-6](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.262-201202-T%21Amd4%21PDF-E&lang=e&type=items#page=133).
 Extra slices in a row share that allowance. Skipped positions have no
 coded length. The report uses fixed storage and does not change pixel output.
-The [local conformance report](benchmarks/CONFORMANCE.md) separates
+The [local conformance report](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/CONFORMANCE.md) separates
 decoder output and timing from these input checks and the VBV model.
 
 ## GStreamer plugin
@@ -300,7 +327,9 @@ other pipelines. The default workspace member is the standalone library.
 From a source checkout on Linux, install pkg-config and the development
 files for GStreamer 1.20 or newer, including GstBase, GstVideo and GLib.
 On Ubuntu these include `libgstreamer1.0-dev`,
-`libgstreamer-plugins-base1.0-dev` and `libglib2.0-dev`.
+`libgstreamer-plugins-base1.0-dev` and `libglib2.0-dev`. Install
+`gstreamer1.0-tools` for the commands below and
+`gstreamer1.0-plugins-base` for the tests.
 Use the [Rust bindings setup guide](https://docs.rs/gstreamer/0.25.4/gstreamer/#installation)
 for other platforms. The following example decodes a recording with a
 MPEG-2 video track using the three Rust elements.
@@ -313,6 +342,16 @@ gst-inspect-1.0 rsmpeg2videoparse
 gst-inspect-1.0 rsmpeg2videodec
 gst-launch-1.0 filesrc location=recording.ts ! rsmpeg2tsdemux ! \
   rsmpeg2videoparse ! rsmpeg2videodec ! fakesink
+```
+
+The export above selects the build in this shell. To install the plugin
+for your Linux user, copy the release library into GStreamer's plugin
+directory. Verify the reported filename in a new shell.
+
+```sh
+install -Dm755 target/release/libgstmpeg2rs.so \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/gstreamer-1.0/plugins/libgstmpeg2rs.so"
+gst-inspect-1.0 mpeg2rs
 ```
 
 This example generates 50 frames including B-pictures and decodes
@@ -412,10 +451,10 @@ cargo deny --workspace --locked check licenses
 The standard plugin tests use `appsrc`, `queue` and `fakesink` to check
 backpressure on both tracks and 33-bit timestamp wrap. Other tests inject
 transport loss or damaged slices and verify recovery through the full Rust
-playback path. The [extended playback tests](benchmarks/README.md#sd-wiedergabe-unter-last)
+playback path. The [extended playback tests](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/README.md#sd-wiedergabe-unter-last)
 cover a live source, sustained SD playback and comparisons with GStreamer
 and libav. By default the audio PID carries numbered markers. The optional
-[A/V test](benchmarks/README.md#zeitversatz-mit-decodierter-audiospur)
+[A/V test](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/README.md#zeitversatz-mit-decodierter-audiospur)
 checks a local MP2 clip before and after decoding and measures paired
 audio and video handoffs against the system clock. No audio files are bundled.
 
@@ -441,7 +480,7 @@ MPEG2_FUZZ_CASES=250000 cargo test --release --locked --all-features --test robu
 cargo test --locked --features alloc --test gstreamer --test prediction_reference --test interlaced_reference --test mpeg1_reference --test refresh -- --ignored
 ```
 
-The [IDCT accuracy checks](benchmarks/CONFORMANCE.md#genauigkeit-der-idct)
+The [IDCT accuracy checks](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/CONFORMANCE.md#genauigkeit-der-idct)
 generate their inputs locally. The regular tests cover 80,000 random blocks.
 The release command also runs the longer eight-million-block comparison.
 
@@ -453,7 +492,7 @@ I/P/B sequences, including random access to open and closed groups.
 The [interlaced tests](tests/interlaced_reference.rs) cover both field
 orders at 576i/25 and 480i/29.97, including separately coded fields.
 
-The [offline VBV check](benchmarks/CONFORMANCE.md#videopuffer-und-eingangsrate)
+The [offline VBV check](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/CONFORMANCE.md#videopuffer-und-eingangsrate)
 reports MPEG-2 video buffer occupancy and input rate separately from
 pixel accuracy. Its synthetic tests run without external test streams.
 
@@ -468,6 +507,28 @@ A video decoder should accept an elementary stream independently of the
 transport or container that carried it. Keep file access, threads and
 GStreamer in adapters that can use `std`. Introduce a shared abstraction
 only when concrete integrations need it.
+
+## CI and release checks
+
+The [GitHub workflow](https://github.com/Streetblock/mpeg2-rs/blob/main/.github/workflows/ci.yml)
+tests the core separately before the workspace enables `alloc`. Its two
+libav comparisons use generated streams. Keep local conformance files,
+real-time tests and long playback measurements out of public CI.
+
+From a clean checkout, review the [changes](CHANGELOG.md), check licenses
+and inspect the standalone `mpeg2` archive before a release.
+
+```sh
+cargo deny --workspace --locked check licenses
+cargo package --locked -p mpeg2 --list
+cargo package --locked -p mpeg2 --all-features
+cargo publish --locked -p mpeg2 --dry-run
+```
+
+These commands stop before uploading. Publication requires a separate
+release decision. The archive excludes the GStreamer workspace member
+and the comparison workspace. Follow the [plugin instructions](#gstreamer-plugin)
+to build or install the shared library.
 
 ## Portability
 
@@ -514,7 +575,7 @@ checks the picture count and total bytes, excluding I/O and decoding.
 
 The separate `benchmarks` workspace in the source checkout compares complete
 PES delivery, checks bytes and timestamps, and measures plugin throughput
-and peak RSS. See the [measurements](benchmarks/README.md) for comparisons
+and peak RSS. See the [measurements](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/README.md) for comparisons
 against M3, `mpeg2ts-reader`, `tsdemux` and `mpegvideoparse`.
 
 The first plugin baseline used a 60-second MPEG-2 video TS (46,455,552 bytes,
@@ -537,7 +598,7 @@ section-based stream types are passed through as raw TS payloads. Scrambled
 payloads are reported and discarded. The Rust video parser frames coded
 pictures. The decoder reconstructs progressive and interlaced MPEG-2
 video, MPEG-1 I/P/B pictures and D-only streams. The
-[Main Profile @ Main Level checks](benchmarks/CONFORMANCE.md) remain open.
+[Main Profile @ Main Level checks](https://github.com/Streetblock/mpeg2-rs/blob/main/benchmarks/CONFORMANCE.md) remain open.
 The [internal bit writer](src/video/encoder.rs) emits headers and test
 streams into caller-provided storage. There is no public video encoder yet.
 

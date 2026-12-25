@@ -2,6 +2,9 @@
 #![cfg(feature = "alloc")]
 
 use mpeg2::video::{DecodeError, Decoder, DisplayDecoder, IntraDecoder};
+#[allow(dead_code)]
+#[path = "pictures/mpeg1.rs"]
+mod mpeg1;
 mod pictures;
 use pictures::{DC, FLAT, GROUP, pack, picture, sample, sequence};
 
@@ -295,6 +298,32 @@ fn changed_geometry_drains_old_layout_and_never_predicts_across_sizes() {
     dec.push(&sample(), 3).unwrap();
     assert_eq!(dec.push(&[], 4).unwrap_err(), DecodeError::InvalidPicture);
     assert_eq!(dec.drain().unwrap().1.y.data(), [129; 256]);
+}
+
+#[test]
+fn switching_to_low_delay_or_d_pictures_makes_two_frames_ready() {
+    let mut low_delay = sample();
+    low_delay[21] |= 0x80;
+    let d = mpeg1::stream(&mpeg1::D_ONLY);
+    let (first_d, next_d) = d.split_at(mpeg1::HEADER + mpeg1::SPACING);
+    for (first, next, kind) in [
+        (low_delay.as_slice(), plus().as_slice(), 1),
+        (first_d, next_d, 4),
+    ] {
+        let mut dec = DisplayDecoder::new();
+        assert!(dec.push(&sample(), 0).unwrap().is_none());
+        let (tag, old) = dec.push(first, 1).unwrap().unwrap();
+        assert_eq!(
+            (tag, old.sequence.low_delay, old.picture.coding_type),
+            (0, false, 1)
+        );
+        assert_eq!(dec.pending_sequence().unwrap().low_delay, kind == 1);
+        assert_eq!(dec.pending_picture().unwrap().coding_type, kind);
+        let (tag, ready) = dec.drain().unwrap();
+        assert_eq!((tag, ready.picture.coding_type), (1, kind));
+        assert_eq!(dec.push(next, 2).unwrap().unwrap().0, 2);
+        assert!(dec.drain().is_none());
+    }
 }
 
 #[test]

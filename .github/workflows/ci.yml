@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust and GStreamer
+        run: |
+          rustup toolchain install stable --no-self-update --profile minimal --component rustfmt,clippy
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav
+      - name: Check formatting, lints and API documentation
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p mpeg2 --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p mpeg2 --all-features --no-deps
+      - name: Test the core without feature unification from the plugin
+        run: cargo test --locked -p mpeg2 --no-default-features
+      - name: Test the core with alloc and the GStreamer elements
+        run: |
+          cargo test --locked --workspace --all-features
+          cargo build --locked -p mpeg2 --all-features
+          rustdoc --edition 2024 --test README.md --extern mpeg2=target/debug/libmpeg2.rlib
+      # Only select generated inputs. Local files, clock and endurance tests stay opt-in.
+      - name: Compare generated pictures and timestamps with libav
+        shell: bash
+        run: |
+          cargo build --locked -p gst-plugin-mpeg2rs
+          compare_generated_stream() {
+            local suite=$1 case_name=$2
+            local cmd=(cargo test --locked -p gst-plugin-mpeg2rs --test "$suite" -- --ignored --exact "$case_name")
+            # An exact filter alone succeeds when a test has been renamed.
+            "${cmd[@]}" --list | grep -Fx "$case_name: test"
+            "${cmd[@]}"
+          }
+          compare_generated_stream decoder dynamic::cbr::independent_decoder_confirms_order_and_pts_on_the_same_stream
+          compare_generated_stream reference predicted_pictures_match_libav_across_two_gops
+      - name: Package and verify the standalone library
+        run: cargo package --locked -p mpeg2 --all-features
+
+  portability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - thumbv7em-none-eabi
+          - x86_64-unknown-freebsd
+          - x86_64-pc-windows-msvc
+          - aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the no_std library with and without an allocator
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --no-self-update --profile minimal --target "$TARGET"
+          cargo build --locked -p mpeg2 --lib --target "$TARGET" --no-default-features
+          cargo build --locked -p mpeg2 --lib --target "$TARGET" --no-default-features --features alloc
+
+  licenses:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check library, plugin and development dependencies
+        run: |
+          rustup toolchain install stable --no-self-update --profile minimal
+          archive=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$archive.tar.gz" -o "$RUNNER_TEMP/deny.tar.gz"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/deny.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "$archive/cargo-deny"
+          PATH="$RUNNER_TEMP:$PATH" cargo deny --workspace --locked check licenses

@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "mpeg2"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Demultiplex MPEG-2 transport streams and parse and decode MPEG-1/2 video in no_std Rust"
 repository = "https://github.com/Streetblock/mpeg2-rs"
@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["mpeg2", "mpeg-ts", "m2ts", "transport-stream"]
 categories = ["multimedia::video", "parser-implementations", "no-std", "no-std::no-alloc"]
-include = ["src/**", "examples/**", "benches/**", "tests/**", "README.md", "ROADMAP.md", "LICENSE-APACHE", "LICENSE-MIT"]
+include = ["src/**", "examples/**", "benches/**", "tests/**", "README.md", "CHANGELOG.md", "ROADMAP.md", "LICENSE-APACHE", "LICENSE-MIT"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -28,6 +28,11 @@ mpeg2ts-reader = "0.18.2"
 [[example]]
 name = "demux"
 required-features = ["alloc"]
+
+[[example]]
+name = "decode"
+required-features = ["alloc"]
+test = true
 
 [[bench]]
 name = "pid"

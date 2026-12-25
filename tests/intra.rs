@@ -7,6 +7,42 @@ mod pictures;
 use pictures::{CODING, DC, FLAT, INTRA, pack, picture, sample, sequence};
 
 #[test]
+fn oversized_picture_reports_the_parser_limit_and_resets_the_decoder() {
+    use mpeg2::video::{MAX_PICTURE_BYTES, Parser, Reject, Step};
+
+    let mut padded = sample();
+    padded.resize(MAX_PICTURE_BYTES + 1, 0);
+    let mut parser = Parser::with_limit(usize::MAX);
+    let Step::Picture(unit) = parser.parse(&padded[..MAX_PICTURE_BYTES], true) else {
+        panic!("the exact limit must fit");
+    };
+    assert_eq!(unit.size, MAX_PICTURE_BYTES);
+    assert_eq!(
+        parser.parse(&padded, true),
+        Step::Skip {
+            size: padded.len(),
+            reason: Reject::TooLarge,
+        }
+    );
+
+    let mut decoder = Decoder::new();
+    let key = sample();
+    decoder.decode(&key).unwrap();
+    assert_eq!(
+        decoder.decode(&padded).unwrap_err(),
+        DecodeError::InvalidPicture
+    );
+    assert_eq!(
+        decoder.decode(&key[unit.picture_offset..]).unwrap_err(),
+        DecodeError::InvalidPicture
+    );
+    assert_eq!(
+        decoder.decode(&key).unwrap().y.rows().next().unwrap(),
+        [129; 16]
+    );
+}
+
+#[test]
 fn macroblock_exceptions_are_per_row_across_slice_boundaries() {
     // Six DC codes, 6 × 32 escape-coded AC levels and six EOBs = 4636 bits.
     let mut long = String::new();
